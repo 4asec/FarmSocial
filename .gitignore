@@ -1,0 +1,27 @@
+# Secrets & local runtime state
+.env
+.env.*
+!.env.example
+
+# Isolated browser profiles (contains session cookies & auth state)
+profiles/*
+!profiles/.gitkeep
+
+# Temporary proof screenshots
+screenshots/*
+!screenshots/.gitkeep
+
+# Local SQLite database & logs
+data/
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.log
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*.pytest_cache/
+.venv/
+venv/
