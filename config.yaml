@@ -19,7 +19,7 @@ concurrency:
 
 limits:
   max_tasks_per_account_per_day: 50
-  max_actions_per_hour: 12
+  max_actions_per_hour: 20
   # Otomatis pause akun jika gagal berturut-turut
   max_consecutive_failures: 2
 

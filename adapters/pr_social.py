@@ -39,6 +39,11 @@ logger = logging.getLogger(__name__)
 PR_SOCIAL_SELECTORS: dict[str, tuple[str, ...]] = {
     # 3-column layout verified from live DOM:
     #   left: aside.card.s-nets | center: section.card.s-feed (div.rows > button.trow[data-row]) | right: aside.card.s-task
+    "header_today": (
+        "header a.today",
+        "a[data-coach='today']",
+        "a.today",
+    ),
     "platform_filter_links": (
         "aside.card.s-nets a[href*='net='], aside a[href*='net='], nav a[href*='net=']",
         "button[data-network], a[data-network]",
@@ -286,6 +291,18 @@ TEXT_PATTERNS: dict[str, Any] = {
         r"(?:periksa dalam|check in|verify in|tunggu)\s+(\d+)\s*(?:dtk|detik|s|sec)",
         re.IGNORECASE,
     ),
+    "live_today_re": re.compile(
+        r"(?:hari ini|today)\s*\$?\s*(\d+(?:[.,]\d+)?)\s*[·•\-]?\s*([\d,.]+)\s*(?:tugas|tasks?)",
+        re.IGNORECASE | re.DOTALL,
+    ),
+    "live_pending_re": re.compile(
+        r"(?:sedang ditinjau|under review|pending review)\s*[:\-]?\s*([\d,.]+)",
+        re.IGNORECASE,
+    ),
+    "live_balance_re": re.compile(
+        r"(?:saldo|balance|dompet)\s*[:\-]?\s*\$\s*(\d+(?:[.,]\d+)?)",
+        re.IGNORECASE,
+    ),
     "slots_ratio_re": re.compile(r"(\d+)\s*/\s*(\d+)"),
     "slots_left_re": re.compile(
         r"(?:sisa(?:\s+slot)?|remaining|left)\s*[:\-]?\s*([\d,.]+)|([\d,.]+)\s*(?:slot|tersisa|left|remaining)",
@@ -441,6 +458,59 @@ def _is_slot_exhausted(panel_text: str, *, has_next_task_button: bool = False) -
         return "SISA SLOT: 0 terdeteksi."
 
     return None
+
+
+def parse_live_stats_text(
+    header_today_text: str,
+    main_text: str = "",
+    *,
+    source_url: str = "",
+) -> Optional[dict[str, Any]]:
+    """Parse live pr.social stats from header ('Hari ini $X · N tugas') or /my-tasks KPI text."""
+    today_earned: Optional[float] = None
+    today_tasks: Optional[int] = None
+    balance_usd: Optional[float] = None
+    pending_review_count: Optional[int] = None
+
+    for candidate in (header_today_text, main_text):
+        if not candidate:
+            continue
+        m = TEXT_PATTERNS["live_today_re"].search(candidate)
+        if m:
+            try:
+                today_earned = float(m.group(1).replace(",", "."))
+            except ValueError:
+                pass
+            today_tasks = _parse_int_number(m.group(2))
+            break
+
+    combined = f"{header_today_text or ''}\n{main_text or ''}"
+    m_pending = TEXT_PATTERNS["live_pending_re"].search(combined)
+    if m_pending:
+        pending_review_count = _parse_int_number(m_pending.group(1))
+
+    m_bal = TEXT_PATTERNS["live_balance_re"].search(combined)
+    if m_bal:
+        try:
+            balance_usd = float(m_bal.group(1).replace(",", "."))
+        except ValueError:
+            pass
+
+    if (
+        today_earned is None
+        and today_tasks is None
+        and balance_usd is None
+        and pending_review_count is None
+    ):
+        return None
+
+    return {
+        "today_earned_usd": today_earned,
+        "today_tasks_count": today_tasks,
+        "balance_usd": balance_usd,
+        "pending_review_count": pending_review_count,
+        "source_url": source_url,
+    }
 
 
 def _task_sort_key(task: DiscoveredTask) -> tuple[bool, int, float, int]:
@@ -611,6 +681,51 @@ class PrSocialAdapter(SiteAdapter):
             return signal
 
         return await super().detect_captcha(page)
+
+    async def fetch_live_stats(
+        self,
+        page: Any,
+        *,
+        timeout_sec: float = 5.0,
+    ) -> Optional[dict[str, Any]]:
+        """Read-only extraction of today's earnings/tasks/pending stats from the open pr.social tab.
+
+        Never navigates, clicks, refreshes, or closes tabs. Returns None on error/timeout.
+        """
+        async def _read() -> Optional[dict[str, Any]]:
+            target = self._resolve_pr_social_page(page)
+            url = getattr(target, "url", "") or ""
+            if "pr.social" not in url.lower():
+                return None
+
+            header_text = ""
+            for selector in PR_SOCIAL_SELECTORS["header_today"]:
+                try:
+                    loc = target.locator(selector).first
+                    if await loc.count() > 0:
+                        header_text = (await loc.inner_text() or "").strip()
+                        if header_text:
+                            break
+                except Exception:
+                    continue
+
+            main_text = ""
+            if not header_text or "/my-tasks" in url.lower() or "/wallet" in url.lower() or "/dashboard" in url.lower():
+                try:
+                    main_text = (await target.inner_text("main") or "")[:3000]
+                except Exception:
+                    try:
+                        main_text = (await target.inner_text("body") or "")[:3000]
+                    except Exception:
+                        pass
+
+            return parse_live_stats_text(header_text, main_text, source_url=url)
+
+        try:
+            return await asyncio.wait_for(_read(), timeout=timeout_sec)
+        except Exception as exc:
+            logger.debug("fetch_live_stats gagal/timeout: %s", exc)
+            return None
 
     async def _check_pending_verification_panel(self, page: Any, panel_text: str) -> Optional[str]:
         other_btn = await self._find_first_visible(page, PR_SOCIAL_SELECTORS["show_another_task_buttons"])
@@ -1506,3 +1621,68 @@ class PrSocialAdapter(SiteAdapter):
             detail=f"[SCREENSHOT_PROOF] {action_detail} | upload={proof_path.name} | review_confirmed={in_review}",
             duration_ms=int((time.monotonic() - started) * 1000),
         )
+
+
+async def fetch_pr_social_live_stats_cdp(
+    cdp_url: str,
+    *,
+    timeout_sec: float = 5.0,
+) -> Optional[dict[str, Any]]:
+    """Read-only helper to pull live stats from an already-open pr.social tab over CDP."""
+    if not cdp_url:
+        return None
+    try:
+        from playwright.async_api import async_playwright
+    except ImportError:
+        return None
+
+    async def _run() -> Optional[dict[str, Any]]:
+        async with async_playwright() as pw:
+            browser = None
+            try:
+                browser = await pw.chromium.connect_over_cdp(cdp_url)
+                if not browser.contexts:
+                    return None
+                ctx = browser.contexts[0]
+                pr_page = next(
+                    (p for p in ctx.pages if "pr.social" in (getattr(p, "url", "") or "").lower()),
+                    None,
+                )
+                if pr_page is None:
+                    return None
+
+                url = getattr(pr_page, "url", "") or ""
+                header_text = ""
+                for selector in PR_SOCIAL_SELECTORS["header_today"]:
+                    try:
+                        loc = pr_page.locator(selector).first
+                        if await loc.count() > 0:
+                            header_text = (await loc.inner_text() or "").strip()
+                            if header_text:
+                                break
+                    except Exception:
+                        continue
+
+                main_text = ""
+                if not header_text or "/my-tasks" in url.lower() or "/wallet" in url.lower() or "/dashboard" in url.lower():
+                    try:
+                        main_text = (await pr_page.inner_text("main") or "")[:3000]
+                    except Exception:
+                        try:
+                            main_text = (await pr_page.inner_text("body") or "")[:3000]
+                        except Exception:
+                            pass
+
+                return parse_live_stats_text(header_text, main_text, source_url=url)
+            finally:
+                if browser is not None:
+                    try:
+                        await browser.close()
+                    except Exception:
+                        pass
+
+    try:
+        return await asyncio.wait_for(_run(), timeout=timeout_sec)
+    except Exception as exc:
+        logger.debug("fetch_pr_social_live_stats_cdp gagal/timeout: %s", exc)
+        return None

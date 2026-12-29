@@ -378,6 +378,7 @@ def status_cmd(ctx: click.Context) -> None:
         f"[bold]Browser:[/bold] {cdp_state}",
         f"[bold]Workers:[/bold] max {cfg.concurrency.max_concurrent_workers} | "
         f"daily_cap={default_cap} | "
+        f"max_per_hour={cfg.limits.max_actions_per_hour} | "
         f"batch={cfg.cooldowns.batch_min_tasks}-{cfg.cooldowns.batch_max_tasks} "
         f"(jeda {cfg.cooldowns.between_tasks_min_sec}-{cfg.cooldowns.between_tasks_max_sec}s, "
         f"istirahat {cfg.cooldowns.batch_rest_min_sec}-{cfg.cooldowns.batch_rest_max_sec}s) | "

@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Awaitable, Callable, Optional
 
 from core.config import AppConfig
 from core.db import Database
@@ -66,10 +67,54 @@ def find_latest_screenshot(
     return max(unique.values(), key=lambda p: p.stat().st_mtime)
 
 
+def _format_live_stats_lines(
+    live_stats: Optional[dict[str, Any]],
+    summary: dict[str, Any],
+) -> list[str]:
+    if not live_stats:
+        return ["Live pr.social: tidak terbaca (pakai DB lokal)"]
+
+    lines = ["Live pr.social:"]
+    earned = live_stats.get("today_earned_usd")
+    tasks_cnt = live_stats.get("today_tasks_count")
+    if earned is not None and tasks_cnt is not None:
+        lines.append(f"- Hari ini: ${earned:.4f} ({tasks_cnt} tugas)")
+    elif earned is not None:
+        lines.append(f"- Hari ini: ${earned:.4f}")
+    elif tasks_cnt is not None:
+        lines.append(f"- Hari ini: {tasks_cnt} tugas")
+
+    balance = live_stats.get("balance_usd")
+    if balance is not None:
+        lines.append(f"- Saldo: ${balance:.4f}")
+
+    pending = live_stats.get("pending_review_count")
+    if pending is not None:
+        lines.append(f"- Sedang ditinjau: {pending} tugas")
+
+    # Informational delta between live pr.social and local SQLite DB
+    delta_parts: list[str] = []
+    if earned is not None:
+        diff_usd = earned - float(summary.get("earned_usd") or 0.0)
+        if abs(diff_usd) >= 0.0001:
+            sign = "+" if diff_usd > 0 else ""
+            delta_parts.append(f"{sign}${diff_usd:.4f}")
+    if tasks_cnt is not None:
+        diff_tasks = int(tasks_cnt) - int(summary.get("tasks_completed") or 0)
+        if diff_tasks != 0:
+            sign = "+" if diff_tasks > 0 else ""
+            delta_parts.append(f"{sign}{diff_tasks} tugas")
+    if delta_parts:
+        lines.append(f"- Info selisih (live - lokal): {' / '.join(delta_parts)}")
+
+    return lines
+
+
 def _format_status_text(
     db: Database,
     cfg: AppConfig,
     runtime_info: Optional[dict[str, Any]] = None,
+    live_stats: Optional[dict[str, Any]] = None,
 ) -> str:
     summary = db.get_today_summary()
     by_status = summary.get("accounts_by_status", {})
@@ -93,7 +138,9 @@ def _format_status_text(
         f"- needs_login: {by_status.get('needs_login', 0)}",
         f"- disabled: {by_status.get('disabled', 0)}",
         "",
-        f"Hari ini ({summary['stat_date']}):",
+        *_format_live_stats_lines(live_stats, summary),
+        "",
+        f"Bot DB (lokal, {summary['stat_date']}):",
         f"- Discovered: {summary['tasks_discovered']}",
         f"- Completed: {summary['tasks_completed']}",
         f"- Failed: {summary['tasks_failed']}",
@@ -159,10 +206,12 @@ class TelegramNotifier:
         db: Database,
         *,
         status_provider: Optional[Callable[[], dict[str, Any]]] = None,
+        live_stats_provider: Optional[Callable[[], Awaitable[Optional[dict[str, Any]]]]] = None,
     ) -> None:
         self.config = config
         self.db = db
         self.status_provider = status_provider
+        self.live_stats_provider = live_stats_provider
         self._token = config.env.telegram_bot_token
         self._admin_chat_id = config.env.telegram_admin_chat_id
         self._app: Any = None
@@ -333,7 +382,13 @@ class TelegramNotifier:
         if not self._is_authorized(update):
             return
         rt = self.status_provider() if self.status_provider else None
-        text = _format_status_text(self.db, self.config, runtime_info=rt)
+        live_stats: Optional[dict[str, Any]] = None
+        if self.live_stats_provider is not None:
+            try:
+                live_stats = await asyncio.wait_for(self.live_stats_provider(), timeout=6.0)
+            except Exception as exc:
+                logger.debug("live_stats_provider gagal/timeout: %s", exc)
+        text = _format_status_text(self.db, self.config, runtime_info=rt, live_stats=live_stats)
         await update.message.reply_text(text)
 
     async def _cmd_accounts(self, update: Any, context: Any) -> None:

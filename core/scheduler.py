@@ -162,9 +162,14 @@ class FarmScheduler:
             config,
             self.db,
             status_provider=self.get_runtime_status,
+            live_stats_provider=self.fetch_live_stats,
         )
         if self.notifier.status_provider is None:
             self.notifier.status_provider = self.get_runtime_status
+        if self.notifier.live_stats_provider is None:
+            self.notifier.live_stats_provider = self.fetch_live_stats
+
+        self._last_live_stats: Optional[dict[str, Any]] = None
 
         self._semaphore = asyncio.Semaphore(config.concurrency.max_concurrent_workers)
         self._stop_event = asyncio.Event()
@@ -179,6 +184,25 @@ class FarmScheduler:
         self._last_daily_report_date: Optional[str] = None
         self._errors_dir = config.screenshots_path / "errors"
         self._errors_dir.mkdir(parents=True, exist_ok=True)
+
+    async def fetch_live_stats(self) -> Optional[dict[str, Any]]:
+        """Return live pr.social stats over CDP (read-only), falling back to last cached snapshot."""
+        cdp_url = os.getenv("CHROME_CDP_URL", "").strip()
+        if not cdp_url:
+            return self._last_live_stats
+        if self._busy_accounts:
+            # Avoid contending on CDP while a worker is actively running
+            return self._last_live_stats
+        try:
+            from adapters.pr_social import fetch_pr_social_live_stats_cdp
+
+            stats = await fetch_pr_social_live_stats_cdp(cdp_url, timeout_sec=5.0)
+            if stats:
+                self._last_live_stats = stats
+                return stats
+        except Exception as exc:
+            logger.debug("Gagal mengambil live stats pr.social via CDP: %s", exc)
+        return self._last_live_stats
 
     def get_runtime_status(self) -> dict[str, Any]:
         in_hours, label = is_within_active_hours(self.config.schedule)
@@ -452,6 +476,15 @@ class FarmScheduler:
                     screenshot_path=shot,
                     category="status_error",
                 )
+
+            # Opportunistically cache live stats from the open tab (read-only, non-fatal)
+            if hasattr(adapter, "fetch_live_stats"):
+                try:
+                    live = await adapter.fetch_live_stats(page, timeout_sec=5.0)
+                    if live:
+                        self._last_live_stats = live
+                except Exception:
+                    pass
 
             # 2. Fetch queued tasks or discover new tasks
             queued = _rank_queued_tasks(
