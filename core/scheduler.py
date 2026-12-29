@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import os
 import random
 import time
 from datetime import datetime
@@ -73,8 +75,34 @@ def is_within_active_hours(
     return False, f"di luar jam aktif | {label}"
 
 
-def get_account_daily_cap(account: dict[str, Any], default_cap: int) -> int:
-    """Resolve daily action/task cap for an account (per-account override or global default)."""
+def resolve_env_daily_cap() -> Optional[int]:
+    """Read optional global daily_cap override from FARM_AGENT_DAILY_CAP env/.env."""
+    raw = os.getenv("FARM_AGENT_DAILY_CAP", "").strip()
+    if not raw:
+        return None
+    try:
+        val = int(raw)
+        if val >= 1:
+            return val
+    except ValueError:
+        logger.warning("FARM_AGENT_DAILY_CAP tidak valid (%r); diabaikan.", raw)
+    return None
+
+
+def get_account_daily_cap(
+    account: dict[str, Any],
+    default_cap: int,
+    *,
+    cli_override: Optional[int] = None,
+) -> int:
+    """Resolve daily_cap: CLI override -> FARM_AGENT_DAILY_CAP env -> account DB -> config default."""
+    if cli_override is not None and cli_override >= 1:
+        return int(cli_override)
+
+    env_cap = resolve_env_daily_cap()
+    if env_cap is not None:
+        return env_cap
+
     fp = account.get("fingerprint") or {}
     raw_cap = fp.get("daily_cap")
     if raw_cap is not None:
@@ -85,6 +113,24 @@ def get_account_daily_cap(account: dict[str, Any], default_cap: int) -> int:
         except (TypeError, ValueError):
             pass
     return default_cap
+
+
+def _rank_queued_tasks(queued: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Order queued tasks by reward DESC, then slots_remaining DESC on equal rewards."""
+    def _sort_key(row: dict[str, Any]) -> tuple[float, int]:
+        reward = float(row.get("reward_usd") or 0.0)
+        slots = -1
+        raw_meta = row.get("raw_meta_json")
+        if isinstance(raw_meta, str) and raw_meta.strip():
+            try:
+                parsed = json.loads(raw_meta)
+                if isinstance(parsed, dict) and parsed.get("slots_remaining") is not None:
+                    slots = int(parsed["slots_remaining"])
+            except (json.JSONDecodeError, TypeError, ValueError):
+                pass
+        return (-reward, -slots)
+
+    return sorted(queued, key=_sort_key)
 
 
 class FarmScheduler:
@@ -99,12 +145,14 @@ class FarmScheduler:
         dry_run: bool = False,
         max_cycles: Optional[int] = None,
         ignore_active_hours: bool = False,
+        daily_cap_override: Optional[int] = None,
     ) -> None:
         self.config = config
         self.db = db or Database(config.db_file_path)
         self.dry_run = dry_run
         self.max_cycles = max_cycles
         self.ignore_active_hours = ignore_active_hours
+        self.daily_cap_override = daily_cap_override
 
         self.browser_manager = BrowserManager(
             config.browser,
@@ -123,6 +171,8 @@ class FarmScheduler:
         self._busy_accounts: set[str] = set()
         self._in_flight: set[asyncio.Task[None]] = set()
         self._next_eligible_at: dict[str, float] = {}
+        self._batch_done: dict[str, int] = {}
+        self._batch_target: dict[str, int] = {}
         self._warned_sites: set[str] = set()
         self._running = False
         self._last_cleanup_ts = 0.0
@@ -152,6 +202,37 @@ class FarmScheduler:
         high = self.config.cooldowns.between_tasks_max_sec
         return random.uniform(low, high)
 
+    def _pick_batch_target(self) -> int:
+        low = self.config.cooldowns.batch_min_tasks
+        high = self.config.cooldowns.batch_max_tasks
+        return random.randint(low, high)
+
+    def _next_batch_cooldown(self, account_id: str, *, count_task: bool = True) -> tuple[float, str]:
+        """Return (cooldown_seconds, log_summary) implementing 5-8 task batch/burst pacing."""
+        if account_id not in self._batch_target:
+            self._batch_target[account_id] = self._pick_batch_target()
+        done = self._batch_done.get(account_id, 0)
+        target = self._batch_target[account_id]
+
+        if not count_task:
+            delay = self._random_task_cooldown()
+            return delay, f"batch={done}/{target} jeda={delay:.1f}s"
+
+        done += 1
+        if done >= target:
+            rest = random.uniform(
+                self.config.cooldowns.batch_rest_min_sec,
+                self.config.cooldowns.batch_rest_max_sec,
+            )
+            label = f"batch_selesai={done}/{target} istirahat={rest:.1f}s"
+            self._batch_done[account_id] = 0
+            self._batch_target[account_id] = self._pick_batch_target()
+            return rest, label
+
+        self._batch_done[account_id] = done
+        delay = self._random_task_cooldown()
+        return delay, f"batch={done}/{target} jeda={delay:.1f}s"
+
     def _error_screenshot_path(self, account_id: str, tag: str) -> Path:
         safe_acc = sanitize_filename_part(account_id, "account")
         safe_tag = sanitize_filename_part(tag, "error")
@@ -167,18 +248,29 @@ class FarmScheduler:
         category: str,
         level: str = "error",
         screenshot_path: Optional[str] = None,
+        db_status: str = "paused",
+        pause_reason_prefix: Optional[str] = None,
     ) -> None:
-        """Pause an account and send an alert (with screenshot when available)."""
+        """Pause an account (or mark 'challenge' for CAPTCHA) and send a Telegram alert."""
+        stored_reason = f"{pause_reason_prefix}: {reason}" if pause_reason_prefix else reason
         self.db.update_account_status(
             account_id,
-            "paused",
-            pause_reason=reason,
+            db_status,
+            pause_reason=stored_reason,
         )
-        text = (
-            f"[FAIL-SAFE] Akun '{account_id}' di-PAUSE.\n"
-            f"Kategori: {category}\n"
-            f"Alasan: {reason}"
-        )
+        if db_status == "challenge":
+            text = (
+                f"[PAUSED_CAPTCHA] Akun '{account_id}' dihentikan sementara (human-in-the-loop).\n"
+                f"Alasan: {reason}\n"
+                f"Tab & jendela Chrome dibiarkan terbuka.\n"
+                f"Setelah selesai manual, kirim: /resume {account_id} atau jalankan python -m core.cli login {account_id}"
+            )
+        else:
+            text = (
+                f"[FAIL-SAFE] Akun '{account_id}' di-PAUSE.\n"
+                f"Kategori: {category}\n"
+                f"Alasan: {reason}"
+            )
         await self.notifier.send_alert(
             text,
             photo_path=screenshot_path,
@@ -192,6 +284,7 @@ class FarmScheduler:
         daily_cap = get_account_daily_cap(
             account,
             self.config.limits.max_tasks_per_account_per_day,
+            cli_override=self.daily_cap_override,
         )
         today_stats = self.db.get_today_account_stats(account_id)
         done_today = int(today_stats["tasks_completed"])
@@ -328,9 +421,11 @@ class FarmScheduler:
                 await self._pause_account_failsafe(
                     account_id,
                     status_res.message or "CAPTCHA / challenge terdeteksi",
-                    category="captcha",
+                    category="paused_captcha",
                     level="critical",
                     screenshot_path=shot,
+                    db_status="challenge",
+                    pause_reason_prefix="paused_captcha",
                 )
                 return float(self.config.cooldowns.error_backoff_sec)
 
@@ -359,10 +454,12 @@ class FarmScheduler:
                 )
 
             # 2. Fetch queued tasks or discover new tasks
-            queued = self.db.get_queued_tasks(
-                account_id,
-                limit=5,
-                min_reward_usd=site_cfg.min_reward_usd,
+            queued = _rank_queued_tasks(
+                self.db.get_queued_tasks(
+                    account_id,
+                    limit=20,
+                    min_reward_usd=site_cfg.min_reward_usd,
+                )
             )
             if not queued:
                 try:
@@ -393,10 +490,12 @@ class FarmScheduler:
                         raw_meta=item.raw_meta,
                     )
 
-                queued = self.db.get_queued_tasks(
-                    account_id,
-                    limit=5,
-                    min_reward_usd=site_cfg.min_reward_usd,
+                queued = _rank_queued_tasks(
+                    self.db.get_queued_tasks(
+                        account_id,
+                        limit=20,
+                        min_reward_usd=site_cfg.min_reward_usd,
+                    )
                 )
 
             if not queued:
@@ -459,13 +558,24 @@ class FarmScheduler:
                     detail=result.error_message or category,
                     duration_ms=result.duration_ms,
                 )
-                await self._pause_account_failsafe(
-                    account_id,
-                    result.error_message or f"{category} terdeteksi saat eksekusi task #{task_id}",
-                    category=category,
-                    level="critical" if result.captcha_detected else "error",
-                    screenshot_path=shot,
-                )
+                if result.captcha_detected:
+                    await self._pause_account_failsafe(
+                        account_id,
+                        result.error_message or f"CAPTCHA / challenge terdeteksi pada task #{task_id}",
+                        category="paused_captcha",
+                        level="critical",
+                        screenshot_path=shot,
+                        db_status="challenge",
+                        pause_reason_prefix="paused_captcha",
+                    )
+                else:
+                    await self._pause_account_failsafe(
+                        account_id,
+                        result.error_message or f"{category} terdeteksi saat eksekusi task #{task_id}",
+                        category=category,
+                        level="error",
+                        screenshot_path=shot,
+                    )
                 return float(self.config.cooldowns.error_backoff_sec)
 
             # 5. Persist result & update failure counters
@@ -516,16 +626,35 @@ class FarmScheduler:
                 detail=result.detail,
                 duration_ms=result.duration_ms,
             )
+            if result.status == "skipped" and result.error_message in (
+                "slot_exhausted",
+                "unsupported_requirement",
+                "pending_verification",
+            ):
+                # Do NOT touch consecutive_failures or _batch_done; move promptly to the next task
+                done = self._batch_done.get(account_id, 0)
+                target = self._batch_target.get(account_id, self.config.cooldowns.batch_min_tasks)
+                logger.info(
+                    "[%s] Task #%d dilewati (%s) batch=%d/%d — lanjut tugas berikutnya",
+                    account_id,
+                    task_id,
+                    result.error_message,
+                    done,
+                    target,
+                )
+                return random.uniform(1.0, 2.5)
+
             self.db.reset_account_failures(account_id)
 
-            cooldown = self._random_task_cooldown()
+            count_in_batch = result.status in ("completed", "verified") and not self.dry_run
+            cooldown, batch_label = self._next_batch_cooldown(account_id, count_task=count_in_batch)
             logger.info(
-                "[%s] Task #%d selesai status=%s dry_run=%s cooldown=%.1fs",
+                "[%s] Task #%d selesai status=%s dry_run=%s %s",
                 account_id,
                 task_id,
                 result.status,
                 self.dry_run,
-                cooldown,
+                batch_label,
             )
             return cooldown
 
@@ -629,12 +758,23 @@ class FarmScheduler:
 
         await self.notifier.start()
         mode_label = "DRY-RUN" if self.dry_run else "LIVE"
+        active_default_cap = (
+            self.daily_cap_override
+            or resolve_env_daily_cap()
+            or self.config.limits.max_tasks_per_account_per_day
+        )
         logger.info(
-            "Scheduler dimulai (mode=%s, max_workers=%d, poll=%ss, daily_cap=%d, max_fail=%d).",
+            "Scheduler dimulai (mode=%s, max_workers=%d, poll=%ss, daily_cap=%d, batch=%d-%d task, jeda=%d-%ds, istirahat=%d-%ds, max_fail=%d).",
             mode_label,
             self.config.concurrency.max_concurrent_workers,
             poll_sec,
-            self.config.limits.max_tasks_per_account_per_day,
+            active_default_cap,
+            self.config.cooldowns.batch_min_tasks,
+            self.config.cooldowns.batch_max_tasks,
+            self.config.cooldowns.between_tasks_min_sec,
+            self.config.cooldowns.between_tasks_max_sec,
+            self.config.cooldowns.batch_rest_min_sec,
+            self.config.cooldowns.batch_rest_max_sec,
             self.config.limits.max_consecutive_failures,
         )
 

@@ -47,14 +47,18 @@ class ConcurrencyConfig(BaseModel):
 
 
 class LimitsConfig(BaseModel):
-    max_tasks_per_account_per_day: int = Field(default=30, ge=1)
+    max_tasks_per_account_per_day: int = Field(default=50, ge=1)
     max_actions_per_hour: int = Field(default=12, ge=1)
     max_consecutive_failures: int = Field(default=3, ge=1)
 
 
 class CooldownsConfig(BaseModel):
-    between_tasks_min_sec: int = Field(default=45, ge=0)
-    between_tasks_max_sec: int = Field(default=120, ge=0)
+    between_tasks_min_sec: int = Field(default=12, ge=0)
+    between_tasks_max_sec: int = Field(default=28, ge=0)
+    batch_min_tasks: int = Field(default=5, ge=1)
+    batch_max_tasks: int = Field(default=8, ge=1)
+    batch_rest_min_sec: int = Field(default=300, ge=0)
+    batch_rest_max_sec: int = Field(default=480, ge=0)
     between_actions_min_sec: int = Field(default=4, ge=0)
     between_actions_max_sec: int = Field(default=12, ge=0)
     error_backoff_sec: int = Field(default=90, ge=0)
@@ -63,6 +67,10 @@ class CooldownsConfig(BaseModel):
     def validate_ranges(self) -> "CooldownsConfig":
         if self.between_tasks_min_sec > self.between_tasks_max_sec:
             raise ValueError("between_tasks_min_sec must be <= between_tasks_max_sec")
+        if self.batch_min_tasks > self.batch_max_tasks:
+            raise ValueError("batch_min_tasks must be <= batch_max_tasks")
+        if self.batch_rest_min_sec > self.batch_rest_max_sec:
+            raise ValueError("batch_rest_min_sec must be <= batch_rest_max_sec")
         if self.between_actions_min_sec > self.between_actions_max_sec:
             raise ValueError("between_actions_min_sec must be <= between_actions_max_sec")
         return self

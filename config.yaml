@@ -18,14 +18,20 @@ concurrency:
   max_retries_per_task: 2
 
 limits:
-  max_tasks_per_account_per_day: 30
+  max_tasks_per_account_per_day: 50
   max_actions_per_hour: 12
   # Otomatis pause akun jika gagal berturut-turut
   max_consecutive_failures: 2
 
 cooldowns:
-  between_tasks_min_sec: 60
-  between_tasks_max_sec: 420
+  # Jeda pendek antar task di dalam satu batch (detik)
+  between_tasks_min_sec: 12
+  between_tasks_max_sec: 28
+  # Mode batch/burst: 5-8 task per batch, lalu istirahat panjang 5-8 menit
+  batch_min_tasks: 5
+  batch_max_tasks: 8
+  batch_rest_min_sec: 300
+  batch_rest_max_sec: 480
   between_actions_min_sec: 4
   between_actions_max_sec: 12
   error_backoff_sec: 90

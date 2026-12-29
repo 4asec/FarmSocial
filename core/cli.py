@@ -28,7 +28,12 @@ from core.browser import (
 )
 from core.config import AppConfig, load_config, normalize_site_key
 from core.db import Database
-from core.scheduler import FarmScheduler, get_account_daily_cap, is_within_active_hours
+from core.scheduler import (
+    FarmScheduler,
+    get_account_daily_cap,
+    is_within_active_hours,
+    resolve_env_daily_cap,
+)
 
 console = Console()
 
@@ -365,13 +370,17 @@ def status_cmd(ctx: click.Context) -> None:
         if cdp_url
         else "[dim]Persistent profile (default)[/dim]"
     )
+    default_cap = resolve_env_daily_cap() or cfg.limits.max_tasks_per_account_per_day
     info_lines = [
         f"[bold]Project:[/bold] {cfg.project.name}",
         f"[bold]Database:[/bold] {cfg.db_file_path}",
         f"[bold]Adapters:[/bold] {adapters_list}",
         f"[bold]Browser:[/bold] {cdp_state}",
         f"[bold]Workers:[/bold] max {cfg.concurrency.max_concurrent_workers} | "
-        f"daily_cap={cfg.limits.max_tasks_per_account_per_day} | "
+        f"daily_cap={default_cap} | "
+        f"batch={cfg.cooldowns.batch_min_tasks}-{cfg.cooldowns.batch_max_tasks} "
+        f"(jeda {cfg.cooldowns.between_tasks_min_sec}-{cfg.cooldowns.between_tasks_max_sec}s, "
+        f"istirahat {cfg.cooldowns.batch_rest_min_sec}-{cfg.cooldowns.batch_rest_max_sec}s) | "
         f"max_fail={cfg.limits.max_consecutive_failures}",
         f"[bold]Jam aktif:[/bold] {'[green]YA[/green]' if in_hours else '[yellow]TIDAK[/yellow]'} ({hours_label})",
         f"[bold]Telegram:[/bold] {tg_state}",
@@ -400,15 +409,30 @@ def status_cmd(ctx: click.Context) -> None:
     default=False,
     help="Jalankan segera tanpa menunggu jendela active_hours.",
 )
+@click.option(
+    "--daily-cap",
+    type=int,
+    default=None,
+    help="Override batas task per hari (juga bisa via env FARM_AGENT_DAILY_CAP).",
+)
 @click.pass_context
-def start_cmd(ctx: click.Context, dry_run: bool, ignore_active_hours: bool) -> None:
+def start_cmd(
+    ctx: click.Context,
+    dry_run: bool,
+    ignore_active_hours: bool,
+    daily_cap: Optional[int],
+) -> None:
     """Jalankan async scheduler worker (dan Telegram bot jika terkonfigurasi)."""
+    if daily_cap is not None and daily_cap < 1:
+        console.print("[red]--daily-cap harus >= 1.[/red]")
+        sys.exit(1)
     cfg, db = _load_context(ctx.obj["config_path"])
     scheduler = FarmScheduler(
         cfg,
         db=db,
         dry_run=dry_run,
         ignore_active_hours=ignore_active_hours,
+        daily_cap_override=daily_cap,
     )
 
     mode = "[yellow]DRY-RUN[/yellow]" if dry_run else "[green]LIVE[/green]"

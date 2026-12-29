@@ -37,49 +37,84 @@ logger = logging.getLogger(__name__)
 # Centralized UI Selectors & Text Patterns (update here if pr.social UI shifts)
 # ---------------------------------------------------------------------------
 PR_SOCIAL_SELECTORS: dict[str, tuple[str, ...]] = {
-    # 3-column layout: left (platform filters), center (task list), right (detail panel)
+    # 3-column layout verified from live DOM:
+    #   left: aside.card.s-nets | center: section.card.s-feed (div.rows > button.trow[data-row]) | right: aside.card.s-task
     "platform_filter_links": (
-        "aside a[href*='net='], nav a[href*='net='], [role='navigation'] a[href*='net=']",
+        "aside.card.s-nets a[href*='net='], aside a[href*='net='], nav a[href*='net=']",
         "button[data-network], a[data-network]",
     ),
     "sort_controls": (
+        "section.s-feed button.dd:has-text('Urutkan')",
+        "section.s-feed button.dd:has-text('Bayaran')",
+        "section.s-feed button.dd:has-text('Sort')",
         "select:has(option:has-text('Bayaran'))",
         "button:has-text('Bayaran tertinggi')",
-        "button:has-text('Urutkan')",
+        "button:has-text('Highest payout')",
         "[role='combobox']",
     ),
     "task_cards": (
+        "section.s-feed div.rows button.trow[data-row]",
+        "div.rows button.trow[data-row]",
+        "button.trow[data-row]",
+        "button.trow",
         "[data-testid*='task-card'], [data-task-id]",
-        "main article, main [role='button'], main li",
-        "[class*='task-card'], [class*='task-item'], [class*='TaskCard']",
     ),
     "detail_panel": (
+        "aside.card.s-task",
+        "aside.s-task",
+        "div.tk",
         "[data-testid*='task-detail'], [class*='task-detail'], [class*='detail-panel']",
-        "aside:last-of-type, main section:last-of-type",
     ),
     "start_buttons": (
+        "aside.s-task button[data-go='start']",
+        "div.tk-f button.btn-p",
+        "button[data-go='start']",
         "button:has-text('Mulai')",
         "a:has-text('Mulai')",
         "button:has-text('Start')",
         "a:has-text('Start')",
     ),
+    "next_task_buttons": (
+        "aside.s-task button:has-text('Tugas berikutnya')",
+        "aside.s-task a:has-text('Tugas berikutnya')",
+        "aside.s-task button:has-text('Next task')",
+        "aside.s-task a:has-text('Next task')",
+    ),
+    "show_another_task_buttons": (
+        "aside.s-task button:has-text('Tampilkan tugas lain')",
+        "aside.s-task a:has-text('Tampilkan tugas lain')",
+        "aside.s-task button:has-text('Show another task')",
+        "aside.s-task a:has-text('Show another task')",
+    ),
     "target_links": (
-        "a[href*='instagram.com']",
-        "a[target='_blank'][href^='http']:not([href*='pr.social'])",
-        "a[href^='http']:not([href*='pr.social'])",
+        "aside.s-task a[href*='instagram.com']",
+        "aside.s-task a[target='_blank'][href^='http']:not([href*='pr.social'])",
+        "aside.s-task a[href^='http']:not([href*='pr.social'])",
     ),
     "confirm_buttons": (
+        "aside.s-task button:has-text('Periksa follow saya')",
+        "aside.s-task button:has-text('Periksa like saya')",
+        "aside.s-task button:has-text('Periksa komentar saya')",
+        "aside.s-task button:has-text('Konfirmasi')",
+        "aside.s-task button:has-text('Confirm')",
         "button:has-text('Periksa follow saya')",
         "button:has-text('Periksa like saya')",
         "button:has-text('Periksa komentar saya')",
+        "button:has-text('Konfirmasi')",
+        "button:has-text('Confirm')",
         "button:has-text('Periksa')",
         "button:has-text('Check my follow')",
         "button:has-text('Verify')",
     ),
     "upload_inputs": (
+        "aside.s-task input[type='file']",
         "input[type='file']",
     ),
     "submit_proof_buttons": (
+        "aside.s-task button:has-text('Kirim bukti')",
+        "aside.s-task button:has-text('Kirim')",
+        "aside.s-task button:has-text('Konfirmasi')",
+        "aside.s-task button:has-text('Confirm')",
         "button:has-text('Kirim bukti')",
         "button:has-text('Kirim')",
         "button:has-text('Unggah')",
@@ -91,14 +126,23 @@ PR_SOCIAL_SELECTORS: dict[str, tuple[str, ...]] = {
         "input[type='password']",
         "form[action*='login']",
         "a[href*='/login']:has-text('Masuk')",
+        "a[href*='/login']:has-text('Sign in')",
         "button:has-text('Masuk')",
     ),
     # Target Instagram action selectors (strictly forward-only; never unfollow/unlike)
+    "ig_header_action_candidates": (
+        "header button",
+        "header [role='button']",
+    ),
     "ig_follow_buttons": (
-        "header button:text-is('Follow')",
         "header button:text-is('Ikuti')",
-        "button:text-is('Follow')",
-        "button:text-is('Ikuti')",
+        "header button:text-is('Follow')",
+        "header button:text-is('Ikuti Balik')",
+        "header button:text-is('Follow Back')",
+        "header [role='button']:text-is('Ikuti')",
+        "header [role='button']:text-is('Follow')",
+        "header [role='button']:text-is('Ikuti Balik')",
+        "header [role='button']:text-is('Follow Back')",
     ),
     "ig_like_buttons": (
         "main svg[aria-label='Like'], article svg[aria-label='Like']",
@@ -118,6 +162,31 @@ PR_SOCIAL_SELECTORS: dict[str, tuple[str, ...]] = {
 }
 
 TEXT_PATTERNS: dict[str, Any] = {
+    "pure_follow_markers": (
+        "ikuti di instagram",
+        "follow on instagram",
+    ),
+    "unsupported_requirement_markers": (
+        "komentar",
+        "komen",
+        "comment",
+        "balas",
+        "reply",
+        "repost",
+        "bagikan",
+        "share",
+        "story",
+        "cerita",
+        "simpan",
+        "save",
+        "unggah",
+        "upload",
+        "bukti",
+    ),
+    "screenshot_keyword_markers": (
+        "screenshot",
+        "tangkapan layar",
+    ),
     "auto_verify_markers": (
         "kami memeriksanya sendiri",
         "tangkapan layar tidak diperlukan",
@@ -140,6 +209,40 @@ TEXT_PATTERNS: dict[str, Any] = {
         "tinjauan manual",
         "manual review",
     ),
+    "pending_verification_markers": (
+        "follow anda sedang diperiksa",
+        "mohon tunggu beberapa menit",
+        "being checked",
+        "verifying your follow",
+        "tampilkan tugas lain",
+        "show another task",
+    ),
+    "challenge_url_tokens": (
+        "recaptcha",
+        "auth_platform/afad",
+        "challenge",
+        "checkpoint",
+    ),
+    "challenge_text_markers": (
+        "saya bukan robot",
+        "i'm not a robot",
+        "verify you're human",
+        "verify you are human",
+        "coba lagi nanti",
+        "try again later",
+    ),
+    "slot_exhausted_markers": (
+        "semua slot sudah terisi",
+        "slot terakhir baru saja diambil",
+        "all slots are filled",
+        "last slot was just taken",
+        "tugas berikutnya",
+        "next task",
+    ),
+    "slot_zero_re": re.compile(
+        r"sisa(?:\s+slot)?\s*[:\-]?\s*0\b|\b0\s*(?:tersisa|slot|remaining|left)\b",
+        re.IGNORECASE,
+    ),
     "review_status_markers": (
         "sedang ditinjau",
         "menunggu tinjauan",
@@ -151,10 +254,19 @@ TEXT_PATTERNS: dict[str, Any] = {
     "already_following_markers": (
         "following",
         "mengikuti",
+        "diikuti",
         "requested",
         "diminta",
         "unfollow",
         "berhenti mengikuti",
+    ),
+    "ig_follow_action_re": re.compile(
+        r"^(?:ikuti|follow|ikuti balik|follow back)$",
+        re.IGNORECASE,
+    ),
+    "ig_already_following_re": re.compile(
+        r"^(?:mengikuti|diikuti|following|diminta|requested)$",
+        re.IGNORECASE,
     ),
     "logout_url_tokens": (
         "/login",
@@ -165,24 +277,35 @@ TEXT_PATTERNS: dict[str, Any] = {
         "/masuk",
     ),
     "reward_re": re.compile(r"\$\s*(\d+(?:[.,]\d+)?)"),
-    "start_reward_re": re.compile(r"mulai\s*[·•\-]?\s*\$\s*(\d+(?:[.,]\d+)?)", re.IGNORECASE),
+    "start_reward_re": re.compile(
+        r"(?:mulai|start)\s*[·•\-]?\s*\$\s*(\d+(?:[.,]\d+)?)",
+        re.IGNORECASE,
+    ),
+    "username_re": re.compile(r"(@[A-Za-z0-9_.]+)"),
     "countdown_re": re.compile(
         r"(?:periksa dalam|check in|verify in|tunggu)\s+(\d+)\s*(?:dtk|detik|s|sec)",
         re.IGNORECASE,
     ),
     "slots_ratio_re": re.compile(r"(\d+)\s*/\s*(\d+)"),
     "slots_left_re": re.compile(
-        r"(?:sisa|remaining|left)\s*[:\-]?\s*(\d+)|\b(\d+)\s*(?:slot|tersisa)",
+        r"(?:sisa(?:\s+slot)?|remaining|left)\s*[:\-]?\s*([\d,.]+)|([\d,.]+)\s*(?:slot|tersisa|left|remaining)",
         re.IGNORECASE,
     ),
 }
 
-# Explicit action keyword mapping
+# Explicit action keyword mapping (Indonesian + English)
 _ACTION_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("comment", ("komentar", "comment", "komen", "balas")),
     ("like", ("suka", "like", "menyukai")),
-    ("follow", ("ikuti", "follow", "pengikut")),
+    ("follow", ("ikuti di instagram", "follow on instagram", "ikuti", "follow", "pengikut")),
 )
+
+
+def _parse_int_number(raw: str) -> Optional[int]:
+    digits = raw.replace(",", "").replace(".", "").strip()
+    if not digits.isdigit():
+        return None
+    return int(digits)
 
 
 def _parse_reward(text: str) -> float:
@@ -196,13 +319,20 @@ def _parse_reward(text: str) -> float:
         return 0.0
 
 
+def _parse_username(text: str) -> Optional[str]:
+    m = TEXT_PATTERNS["username_re"].search(text)
+    return m.group(1) if m else None
+
+
 def _parse_slots_remaining(text: str) -> Optional[int]:
-    """Return remaining slots if detectable, else None (unknown = treat as available)."""
+    """Return remaining slots if detectable (supports comma thousands like '15,927 tersisa')."""
     m_left = TEXT_PATTERNS["slots_left_re"].search(text)
     if m_left:
-        val = m_left.group(1) or m_left.group(2)
-        if val is not None:
-            return int(val)
+        raw = m_left.group(1) or m_left.group(2)
+        if raw is not None:
+            parsed = _parse_int_number(raw)
+            if parsed is not None:
+                return parsed
 
     m_ratio = TEXT_PATTERNS["slots_ratio_re"].search(text)
     if m_ratio:
@@ -223,6 +353,107 @@ def _infer_action_type(text: str) -> str:
 def _is_premium_task(text: str) -> bool:
     lower = text.lower()
     return any(marker in lower for marker in TEXT_PATTERNS["premium_markers"])
+
+
+def _strip_auto_verify_negations(lower_text: str) -> str:
+    """Remove phrases like 'tangkapan layar tidak diperlukan' so they don't falsely reject auto-verify."""
+    cleaned = lower_text
+    for phrase in TEXT_PATTERNS["auto_verify_markers"]:
+        if phrase in cleaned:
+            cleaned = cleaned.replace(phrase, " ")
+    return cleaned
+
+
+def _check_follow_only_auto_verify(
+    title: str,
+    text: str,
+    *,
+    has_file_input: bool = False,
+    require_auto_marker: bool = False,
+) -> Optional[str]:
+    """Return rejection reason if task is NOT pure Follow + Auto-Verify, else None."""
+    if has_file_input:
+        return "Input upload file (input[type='file']) terdeteksi."
+
+    title_lower = (title or "").strip().lower()
+    if title_lower and not any(m in title_lower for m in TEXT_PATTERNS["pure_follow_markers"]):
+        return f"Bukan tugas follow murni ({title!r})."
+
+    raw_lower = (text or "").lower()
+    has_auto_marker = any(m in raw_lower for m in TEXT_PATTERNS["auto_verify_markers"])
+
+    # Check non-follow requirements first
+    for marker in TEXT_PATTERNS["unsupported_requirement_markers"]:
+        if marker in raw_lower:
+            return f"Syarat non-follow terdeteksi ({marker!r})."
+
+    # Strip auto-verify negation phrases before checking 'screenshot'/'tangkapan layar'
+    cleaned = _strip_auto_verify_negations(raw_lower)
+    for marker in TEXT_PATTERNS["screenshot_keyword_markers"]:
+        if marker in cleaned:
+            return f"Syarat screenshot terdeteksi ({marker!r})."
+
+    if require_auto_marker and not has_auto_marker:
+        return "Penanda verifikasi otomatis ('Kami memeriksanya sendiri') tidak ditemukan."
+
+    return None
+
+
+def _is_pending_verification(panel_text: str, *, has_show_another_button: bool = False) -> Optional[str]:
+    """Detect 'Follow Anda sedang diperiksa' / 'Tampilkan tugas lain' pending state."""
+    if has_show_another_button:
+        return "Tombol 'Tampilkan tugas lain' terdeteksi (verifikasi follow masih tertunda)."
+
+    lower = (panel_text or "").lower()
+    for marker in TEXT_PATTERNS["pending_verification_markers"]:
+        if marker in lower:
+            return f"Verifikasi follow tertunda ({marker!r})."
+
+    return None
+
+
+def _check_challenge_signals(url: str, body_text: str) -> Optional[str]:
+    """Detect CAPTCHA/challenge/rate-limit signals in URL or page text (ID & EN)."""
+    url_lower = (url or "").lower()
+    for token in TEXT_PATTERNS["challenge_url_tokens"]:
+        if token in url_lower:
+            return f"URL challenge terdeteksi ({token!r}): {url}"
+
+    text_lower = (body_text or "").lower()
+    for marker in TEXT_PATTERNS["challenge_text_markers"]:
+        if marker in text_lower:
+            return f"Teks challenge/limit terdeteksi ({marker!r})"
+
+    return None
+
+
+def _is_slot_exhausted(panel_text: str, *, has_next_task_button: bool = False) -> Optional[str]:
+    """Detect 'all slots filled' / 'SISA SLOT: 0' / 'Tugas berikutnya' state in aside.card.s-task."""
+    if has_next_task_button:
+        return "Tombol 'Tugas berikutnya' terdeteksi (slot tugas habis)."
+
+    lower = (panel_text or "").lower()
+    for marker in TEXT_PATTERNS["slot_exhausted_markers"]:
+        if marker in lower:
+            return f"Slot habis terdeteksi ({marker!r})."
+
+    if TEXT_PATTERNS["slot_zero_re"].search(panel_text or ""):
+        return "SISA SLOT: 0 terdeteksi."
+
+    return None
+
+
+def _task_sort_key(task: DiscoveredTask) -> tuple[bool, int, float, int]:
+    """Sort key: regular first, slots > 5, highest reward, largest remaining slots tie-breaker."""
+    slots = task.raw_meta.get("slots_remaining")
+    has_slots = 1 if (slots is None or int(slots) > 5) else 0
+    slots_val = int(slots) if slots is not None else -1
+    return (
+        bool(task.raw_meta.get("is_premium", False)),
+        -has_slots,
+        -float(task.reward_usd),
+        -slots_val,
+    )
 
 
 def _infer_verification_mode(text: str, has_file_input: bool = False) -> str:
@@ -293,12 +524,31 @@ class PrSocialAdapter(SiteAdapter):
                 continue
         return None
 
-    async def _ensure_tasks_page(self, page: Any) -> Any:
+    def _resolve_pr_social_page(self, page: Any) -> Any:
+        """Select the open tab whose URL contains 'pr.social' so we never operate on instagram.com."""
+        if "pr.social" in (getattr(page, "url", "") or "").lower():
+            return page
+        ctx = getattr(page, "context", None)
+        pages = getattr(ctx, "pages", None) or []
+        # Prefer exact tasks tab if multiple pr.social tabs exist
+        for p in pages:
+            if "pr.social/tasks" in (getattr(p, "url", "") or "").lower():
+                return p
+        for p in pages:
+            if "pr.social" in (getattr(p, "url", "") or "").lower():
+                return p
+        return page
+
+    async def _ensure_tasks_page(self, page: Any, *, force_reload: bool = False) -> tuple[Any, Any]:
+        target_page = self._resolve_pr_social_page(page)
         target_url = self.site_config.tasks_url or f"{self.site_config.base_url.rstrip('/')}/tasks?net={self.default_platform}"
+        current_url = (getattr(target_page, "url", "") or "").lower()
+        if not force_reload and "pr.social/tasks" in current_url and f"net={self.default_platform}" in current_url:
+            return target_page, None
         timeout_ms = int(self.site_config.verification_timeout_sec * 1000)
-        response = await page.goto(target_url, wait_until="domcontentloaded", timeout=timeout_ms)
-        await page.wait_for_timeout(1200)
-        return response
+        response = await target_page.goto(target_url, wait_until="domcontentloaded", timeout=timeout_ms)
+        await target_page.wait_for_timeout(1200)
+        return target_page, response
 
     async def _apply_sort_order(self, page: Any) -> None:
         """Best-effort attempt to sort the middle task list by 'Bayaran tertinggi'."""
@@ -309,6 +559,10 @@ class PrSocialAdapter(SiteAdapter):
                 ctrl = page.locator(selector).first
                 if await ctrl.count() == 0 or not await ctrl.is_visible():
                     continue
+                current_text = (await ctrl.inner_text() or "").strip().lower()
+                if self.sort_order.lower() in current_text:
+                    # Already sorted by desired option (avoid toggling dropdown needlessly)
+                    return
                 tag = await ctrl.evaluate("el => el.tagName.toLowerCase()")
                 if tag == "select":
                     await ctrl.select_option(label=self.sort_order)
@@ -337,6 +591,34 @@ class PrSocialAdapter(SiteAdapter):
             except Exception:
                 continue
         return None
+
+    async def detect_captcha(self, page: Any) -> Optional[str]:
+        """Extend base CAPTCHA detection with pr.social / Instagram challenge URL & ID/EN text markers."""
+        current_url = ""
+        try:
+            current_url = getattr(page, "url", "") or ""
+        except Exception:
+            pass
+
+        body_text = ""
+        try:
+            body_text = (await page.inner_text("body") or "")[:5000]
+        except Exception:
+            pass
+
+        signal = _check_challenge_signals(current_url, body_text)
+        if signal:
+            return signal
+
+        return await super().detect_captcha(page)
+
+    async def _check_pending_verification_panel(self, page: Any, panel_text: str) -> Optional[str]:
+        other_btn = await self._find_first_visible(page, PR_SOCIAL_SELECTORS["show_another_task_buttons"])
+        return _is_pending_verification(panel_text, has_show_another_button=other_btn is not None)
+
+    async def _check_slot_exhausted_panel(self, page: Any, panel_text: str) -> Optional[str]:
+        next_btn = await self._find_first_visible(page, PR_SOCIAL_SELECTORS["next_task_buttons"])
+        return _is_slot_exhausted(panel_text, has_next_task_button=next_btn is not None)
 
     async def _get_detail_panel_text(self, page: Any) -> tuple[str, bool]:
         has_file_input = False
@@ -389,7 +671,7 @@ class PrSocialAdapter(SiteAdapter):
                 for idx in range(min(count, 10)):
                     item = loc.nth(idx)
                     href = await item.get_attribute("href")
-                    if href and "pr.social" not in href:
+                    if href and "pr.social" not in href and "prsocial.app" not in href:
                         return urljoin(self.site_config.base_url, href)
             except Exception:
                 continue
@@ -408,6 +690,102 @@ class PrSocialAdapter(SiteAdapter):
             logger.info("Menunggu countdown verifikasi pr.social: ~%ds tersisa", remaining)
             await asyncio.sleep(sleep_for)
 
+    async def inspect_ig_follow_state(self, target_page: Any) -> tuple[str, Optional[Any], str]:
+        """Inspect Instagram profile <header> for follow/following action buttons.
+
+        Strictly searches <header> first to avoid 'Saran untuk Anda' buttons and
+        matches exact button text (never substring on stats like '4.468 diikuti').
+
+        Returns:
+            (state, locator_or_none, matched_label)
+            where state in {'ready_to_follow', 'already_following', 'not_found'}.
+        """
+        follow_re = TEXT_PATTERNS["ig_follow_action_re"]
+        already_re = TEXT_PATTERNS["ig_already_following_re"]
+
+        for selector in PR_SOCIAL_SELECTORS["ig_header_action_candidates"]:
+            try:
+                loc = target_page.locator(selector)
+                count = min(await loc.count(), 40)
+                for idx in range(count):
+                    item = loc.nth(idx)
+                    try:
+                        if not await item.is_visible():
+                            continue
+                        raw_text = await item.inner_text() or ""
+                        label = re.sub(r"\s+", " ", raw_text).strip()
+                        if not label:
+                            continue
+                        if already_re.match(label):
+                            return "already_following", item, label
+                        if follow_re.match(label):
+                            return "ready_to_follow", item, label
+                    except Exception:
+                        continue
+            except Exception as exc:
+                logger.debug("Gagal memindai selector header %s: %s", selector, exc)
+
+        return "not_found", None, ""
+
+    async def _wait_for_ig_profile_ready(
+        self,
+        target_page: Any,
+        *,
+        timeout_sec: int = 30,
+    ) -> tuple[str, Optional[Any], str]:
+        """Poll Instagram SPA every 1s until <header> follow/following action button is visible."""
+        try:
+            await target_page.bring_to_front()
+        except Exception:
+            pass
+
+        deadline = time.monotonic() + max(5, timeout_sec)
+        while time.monotonic() < deadline:
+            state, btn, label = await self.inspect_ig_follow_state(target_page)
+            if state in ("ready_to_follow", "already_following"):
+                return state, btn, label
+
+            # Stop early if challenge or login wall appeared
+            if await self.detect_captcha(target_page) or await self.detect_logged_out(target_page):
+                return "not_found", None, ""
+
+            await asyncio.sleep(1.0)
+
+        return "not_found", None, ""
+
+    def _find_opened_target_tab(
+        self,
+        context: Any,
+        before_pages: list[Any],
+        *,
+        username: Optional[str] = None,
+    ) -> Optional[Any]:
+        """Compare tab list before/after clicking Mulai to locate the target Instagram tab."""
+        before_set = set(before_pages)
+        new_pages = [p for p in context.pages if p not in before_set]
+        clean_user = (username or "").lstrip("@").strip().lower()
+
+        # Prefer newly opened tab matching the target username (never IG home)
+        if clean_user:
+            for p in new_pages:
+                url = (getattr(p, "url", "") or "").lower()
+                if clean_user in url and "pr.social" not in url:
+                    return p
+
+        for p in new_pages:
+            url = (getattr(p, "url", "") or "").strip().lower().rstrip("/")
+            if url and "pr.social" not in url and url != "https://www.instagram.com":
+                return p
+
+        # Fallback: already-open tab matching target username exactly
+        if clean_user:
+            for p in context.pages:
+                url = (getattr(p, "url", "") or "").lower()
+                if f"instagram.com/{clean_user}" in url:
+                    return p
+
+        return None
+
     async def _perform_instagram_action(
         self,
         target_page: Any,
@@ -416,28 +794,20 @@ class PrSocialAdapter(SiteAdapter):
         comment_text: Optional[str] = None,
     ) -> tuple[bool, str]:
         """Execute forward-only social action on target tab (NO unfollow / NO unlike)."""
-        await self.human_delay(1.5, 3.5)
+        await self.human_delay(1.0, 2.5)
 
         if action_type == "follow":
-            btn = await self._find_first_visible(target_page, PR_SOCIAL_SELECTORS["ig_follow_buttons"])
-            if not btn:
-                # Check if already following (never unfollow!)
-                body_sample = ""
-                try:
-                    body_sample = (await target_page.inner_text("header") or "").lower()
-                except Exception:
-                    pass
-                if any(m in body_sample for m in TEXT_PATTERNS["already_following_markers"]):
-                    return True, "Sudah berstatus Following/Mengikuti (tidak ada aksi unfollow)."
-                return False, "Tombol Follow/Ikuti tidak ditemukan pada tab target."
-
-            label = (await btn.inner_text() or "").strip().lower()
-            if any(m in label for m in TEXT_PATTERNS["already_following_markers"]):
+            state, btn, label = await self._wait_for_ig_profile_ready(target_page, timeout_sec=30)
+            if state == "already_following":
                 return True, f"Sudah berstatus {label!r} (dilewati, tidak unfollow)."
 
-            await btn.click()
-            await self.human_delay(1.5, 3.0)
-            return True, "Klik tombol Follow/Ikuti berhasil."
+            if state == "ready_to_follow" and btn is not None:
+                await self.human_delay(0.8, 1.8)
+                await btn.click()
+                await self.human_delay(1.5, 3.0)
+                return True, f"Klik tombol {label!r} berhasil."
+
+            return False, "Tombol Follow/Ikuti tidak ditemukan pada <header> tab target setelah menunggu 30s."
 
         if action_type == "like":
             # Only click SVG labeled Like/Suka; NEVER click Unlike/Batal suka
@@ -488,7 +858,7 @@ class PrSocialAdapter(SiteAdapter):
     async def check_status(self, page: Any, account: dict[str, Any]) -> StatusCheckResult:
         account_id = account["id"]
         try:
-            response = await self._ensure_tasks_page(page)
+            page, response = await self._ensure_tasks_page(page)
         except Exception as exc:
             shot = await self.safe_screenshot(
                 page,
@@ -557,8 +927,7 @@ class PrSocialAdapter(SiteAdapter):
     ) -> list[DiscoveredTask]:
         account_id = account["id"]
         tasks_url = self.site_config.tasks_url
-        if "pr.social/tasks" not in (getattr(page, "url", "") or "").lower():
-            await self._ensure_tasks_page(page)
+        page, _ = await self._ensure_tasks_page(page)
 
         await self._apply_sort_order(page)
 
@@ -579,7 +948,27 @@ class PrSocialAdapter(SiteAdapter):
                 if not text or len(text) < 4:
                     continue
 
-                reward = _parse_reward(text)
+                # Structured extraction matching real pr.social row DOM
+                action_label = ""
+                handle = None
+                reward_text = ""
+                try:
+                    b_el = card.locator("span.tr-m b").first
+                    if await b_el.count() > 0:
+                        action_label = (await b_el.inner_text() or "").strip()
+                    bdi_el = card.locator("span.tr-m small.ml bdi").first
+                    if await bdi_el.count() > 0:
+                        handle = (await bdi_el.inner_text() or "").strip() or None
+                    rw_el = card.locator("span.tr-r").first
+                    if await rw_el.count() > 0:
+                        reward_text = (await rw_el.inner_text() or "").strip()
+                except Exception:
+                    pass
+
+                if not handle:
+                    handle = _parse_username(text)
+
+                reward = _parse_reward(reward_text or text)
                 if reward < float(self.site_config.min_reward_usd or 0.0):
                     continue
 
@@ -589,15 +978,41 @@ class PrSocialAdapter(SiteAdapter):
                     continue
 
                 slots_left = _parse_slots_remaining(text)
-                if slots_left is not None and slots_left <= 0:
+                if slots_left is not None and slots_left <= 5:
+                    logger.debug(
+                        "[%s] Melewati tugas dengan sisa slot tipis (%s <= 5): %s",
+                        account_id,
+                        slots_left,
+                        text[:60],
+                    )
                     continue
 
                 lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-                title = lines[0][:120] if lines else f"pr.social task #{idx + 1}"
+                if not action_label:
+                    action_label = lines[0][:100] if lines else f"pr.social task #{idx + 1}"
+
+                # Mandatory filter: pure Follow on Instagram only (skip comment/share/screenshot/etc.)
+                reject_reason = _check_follow_only_auto_verify(
+                    action_label,
+                    text,
+                    has_file_input=False,
+                    require_auto_marker=False,
+                )
+                if reject_reason:
+                    logger.debug("[%s] Melewati tugas non-follow/unsupported: %s | %s", account_id, reject_reason, text[:60])
+                    continue
+
+                title = f"{action_label} {handle}".strip() if (handle and handle not in action_label) else action_label
+                title = title[:140]
+
                 action_type = _infer_action_type(text)
                 ver_mode = _infer_verification_mode(text)
 
-                raw_id = await card.get_attribute("data-task-id") or await card.get_attribute("data-id")
+                raw_id = (
+                    await card.get_attribute("data-row")
+                    or await card.get_attribute("data-task-id")
+                    or await card.get_attribute("data-id")
+                )
                 if raw_id:
                     ext_id = f"pr_{sanitize_filename_part(raw_id, 'task')}"
                 else:
@@ -627,6 +1042,9 @@ class PrSocialAdapter(SiteAdapter):
                         verification_mode=ver_mode,
                         raw_meta={
                             "card_index": idx,
+                            "data_row": raw_id,
+                            "username": handle,
+                            "action_label": action_label,
                             "is_premium": is_premium,
                             "slots_remaining": slots_left,
                             "snippet": text[:300],
@@ -636,14 +1054,8 @@ class PrSocialAdapter(SiteAdapter):
             except Exception as exc:
                 logger.debug("[%s] Gagal mem-parsing kartu tugas #%d: %s", account_id, idx, exc)
 
-        # Prioritize regular tasks with slots > 0 and highest reward first
-        discovered.sort(
-            key=lambda t: (
-                bool(t.raw_meta.get("is_premium", False)),
-                -(1 if (t.raw_meta.get("slots_remaining") is None or t.raw_meta.get("slots_remaining", 0) > 0) else 0),
-                -t.reward_usd,
-            )
-        )
+        # Prioritize regular tasks, highest reward, and largest remaining slots on ties
+        discovered.sort(key=_task_sort_key)
         return discovered[:limit]
 
     async def execute_task(
@@ -670,9 +1082,8 @@ class PrSocialAdapter(SiteAdapter):
             dry_run,
         )
 
-        # Ensure we are on tasks page and session is healthy
-        if "pr.social/tasks" not in (getattr(page, "url", "") or "").lower():
-            await self._ensure_tasks_page(page)
+        # Always select the pr.social tab (never instagram.com)
+        page, _ = await self._ensure_tasks_page(page)
 
         captcha_reason = await self.detect_captcha(page)
         if captcha_reason:
@@ -704,19 +1115,38 @@ class PrSocialAdapter(SiteAdapter):
                 duration_ms=int((time.monotonic() - started) * 1000),
             )
 
-        # Select the matching task card in the center column
-        title = str(task.get("title") or "").strip()
+        # Select the matching task card in the center column (in dry_run, avoid clicking if already selected)
+        data_row = meta.get("data_row")
+        username = meta.get("username") or _parse_username(str(task.get("title") or ""))
         selected_card = False
-        if title:
+
+        if dry_run:
+            # Read-only in dry-run: do not click rows unnecessarily if detail panel is already showing this task
+            current_detail, _ = await self._get_detail_panel_text(page)
+            if username and username.lower() in current_detail.lower():
+                selected_card = True
+
+        if not selected_card and not dry_run and data_row:
             try:
-                match_card = page.get_by_text(title[:40], exact=False).first
+                exact_row = page.locator(f"button.trow[data-row='{data_row}']").first
+                if await exact_row.count() > 0 and await exact_row.is_visible():
+                    await exact_row.click()
+                    await page.wait_for_timeout(800)
+                    selected_card = True
+            except Exception:
+                pass
+
+        if not selected_card and not dry_run and username:
+            try:
+                match_card = page.locator("button.trow", has_text=username).first
                 if await match_card.count() > 0 and await match_card.is_visible():
                     await match_card.click()
                     await page.wait_for_timeout(800)
                     selected_card = True
             except Exception:
                 pass
-        if not selected_card:
+
+        if not selected_card and not dry_run:
             cards = await self._find_task_card_locator(page)
             card_idx = int(meta.get("card_index", 0))
             if cards and await cards.count() > card_idx:
@@ -730,6 +1160,57 @@ class PrSocialAdapter(SiteAdapter):
                 verification_mode="unknown",
                 detail="Tugas Premium (tinjauan manual) dilewati sesuai skip_premium_manual_review.",
                 error_message="premium_manual_review",
+                duration_ms=int((time.monotonic() - started) * 1000),
+            )
+
+        # Pre-check pending_verification BEFORE clicking 'Mulai' (do NOT click anything)
+        pending_reason = await self._check_pending_verification_panel(page, panel_text)
+        if pending_reason:
+            logger.info(
+                "[%s] Task=%s dilewati (pending_verification sebelum Mulai): %s",
+                account_id,
+                task_id,
+                pending_reason,
+            )
+            return TaskExecutionResult(
+                status="skipped",
+                verification_mode="unknown",
+                detail=f"pending_verification: {pending_reason}",
+                error_message="pending_verification",
+                duration_ms=int((time.monotonic() - started) * 1000),
+            )
+
+        # Pre-check slot exhausted BEFORE clicking 'Mulai'
+        exhausted_reason = await self._check_slot_exhausted_panel(page, panel_text)
+        if exhausted_reason:
+            logger.info("[%s] Task=%s dilewati (slot_exhausted sebelum Mulai): %s", account_id, task_id, exhausted_reason)
+            return TaskExecutionResult(
+                status="skipped",
+                verification_mode="unknown",
+                detail=f"slot_exhausted: {exhausted_reason}",
+                error_message="slot_exhausted",
+                duration_ms=int((time.monotonic() - started) * 1000),
+            )
+
+        # Mandatory pre-check: Follow Only + Auto-Verify (BEFORE clicking 'Mulai')
+        unsupported_reason = _check_follow_only_auto_verify(
+            str(meta.get("action_label") or task.get("title") or ""),
+            panel_text,
+            has_file_input=has_file_input,
+            require_auto_marker=True,
+        )
+        if unsupported_reason:
+            logger.info(
+                "[%s] Task=%s dilewati (unsupported_requirement sebelum Mulai): %s",
+                account_id,
+                task_id,
+                unsupported_reason,
+            )
+            return TaskExecutionResult(
+                status="skipped",
+                verification_mode="unknown",
+                detail=f"unsupported_requirement: {unsupported_reason}",
+                error_message="unsupported_requirement",
                 duration_ms=int((time.monotonic() - started) * 1000),
             )
 
@@ -770,12 +1251,53 @@ class PrSocialAdapter(SiteAdapter):
                 duration_ms=int((time.monotonic() - started) * 1000),
             )
 
-        # Live mode: click 'Mulai' to open task panel / reveal target link & form
+        # Live mode: click 'Mulai' and detect whether it opened a new target tab or revealed a link
+        context = page.context
+        before_pages = list(context.pages)
+        popup_target_page: Optional[Any] = None
+
         if start_btn:
             await self.human_delay(1.0, 2.5)
             await start_btn.click()
-            await page.wait_for_timeout(1200)
+            await page.wait_for_timeout(1500)
+            popup_target_page = self._find_opened_target_tab(
+                context,
+                before_pages,
+                username=username,
+            )
             panel_text, has_file_input = await self._get_detail_panel_text(page)
+            # Post-check pending_verification AFTER clicking 'Mulai' (do NOT click anything)
+            pending_after = await self._check_pending_verification_panel(page, panel_text)
+            if pending_after and popup_target_page is None:
+                logger.info(
+                    "[%s] Task=%s dilewati (pending_verification sesudah Mulai): %s",
+                    account_id,
+                    task_id,
+                    pending_after,
+                )
+                return TaskExecutionResult(
+                    status="skipped",
+                    verification_mode=db_ver_mode,
+                    detail=f"pending_verification: {pending_after}",
+                    error_message="pending_verification",
+                    duration_ms=int((time.monotonic() - started) * 1000),
+                )
+            # Post-check slot exhausted AFTER clicking 'Mulai' (last slot grabbed just now)
+            exhausted_after = await self._check_slot_exhausted_panel(page, panel_text)
+            if exhausted_after and popup_target_page is None:
+                logger.info(
+                    "[%s] Task=%s dilewati (slot_exhausted sesudah Mulai): %s",
+                    account_id,
+                    task_id,
+                    exhausted_after,
+                )
+                return TaskExecutionResult(
+                    status="skipped",
+                    verification_mode=db_ver_mode,
+                    detail=f"slot_exhausted: {exhausted_after}",
+                    error_message="slot_exhausted",
+                    duration_ms=int((time.monotonic() - started) * 1000),
+                )
             target_url = await self._extract_target_url(page, task) or target_url
             detected_after = _infer_verification_mode(panel_text, has_file_input=has_file_input)
             if detected_after == "auto":
@@ -785,7 +1307,14 @@ class PrSocialAdapter(SiteAdapter):
                 effective_mode = "screenshot_proof"
                 db_ver_mode = "screenshot"
 
-        if not target_url or "pr.social" in target_url:
+        if popup_target_page is not None:
+            target_page = popup_target_page
+            logger.info("[%s] Tab target terdeteksi setelah Mulai: %s", account_id, getattr(target_page, "url", ""))
+        elif target_url and "pr.social" not in target_url and target_url.rstrip("/") != "https://www.instagram.com":
+            target_page = await context.new_page()
+            timeout_ms = int(self.site_config.verification_timeout_sec * 1000)
+            await target_page.goto(target_url, wait_until="domcontentloaded", timeout=timeout_ms)
+        else:
             shot = await self.safe_screenshot(
                 page,
                 self.build_screenshot_path(account_id, f"task{task_id}_no_target", subdir="errors"),
@@ -794,23 +1323,30 @@ class PrSocialAdapter(SiteAdapter):
                 status="failed",
                 verification_mode=db_ver_mode,
                 screenshot_path=shot,
-                error_message="URL target eksternal tidak ditemukan setelah klik Mulai.",
+                error_message="Tab/URL target eksternal tidak ditemukan setelah klik Mulai.",
                 duration_ms=int((time.monotonic() - started) * 1000),
             )
 
-        # Open target URL in a new tab inside the SAME persistent context
-        context = page.context
-        target_page = await context.new_page()
         proof_path: Optional[Path] = None
         action_ok = False
         action_detail = ""
+        keep_target_tab_open = False
         try:
-            timeout_ms = int(self.site_config.verification_timeout_sec * 1000)
-            await target_page.goto(target_url, wait_until="domcontentloaded", timeout=timeout_ms)
-            await target_page.wait_for_timeout(max(2, int(self.site_config.auto_verify_open_target_sec)) * 1000)
+            try:
+                await target_page.wait_for_load_state("domcontentloaded", timeout=30000)
+            except Exception:
+                pass
+            try:
+                await target_page.bring_to_front()
+            except Exception:
+                pass
+
+            # Wait briefly for initial SPA paint (follow polls up to 30s inside _perform_instagram_action)
+            await target_page.wait_for_timeout(1500)
 
             target_captcha = await self.detect_captcha(target_page)
             if target_captcha:
+                keep_target_tab_open = True
                 shot = await self.safe_screenshot(
                     target_page,
                     self.build_screenshot_path(account_id, f"task{task_id}_target_captcha", subdir="errors"),
@@ -826,6 +1362,7 @@ class PrSocialAdapter(SiteAdapter):
 
             target_logout = await self.detect_logged_out(target_page)
             if target_logout:
+                keep_target_tab_open = True
                 shot = await self.safe_screenshot(
                     target_page,
                     self.build_screenshot_path(account_id, f"task{task_id}_target_logout", subdir="errors"),
@@ -846,6 +1383,22 @@ class PrSocialAdapter(SiteAdapter):
                 comment_text=str(comment_text) if comment_text else None,
             )
             if not action_ok:
+                # Re-check if failure happened because a CAPTCHA/challenge appeared mid-poll
+                mid_captcha = await self.detect_captcha(target_page)
+                if mid_captcha:
+                    keep_target_tab_open = True
+                    shot = await self.safe_screenshot(
+                        target_page,
+                        self.build_screenshot_path(account_id, f"task{task_id}_target_captcha", subdir="errors"),
+                    )
+                    return TaskExecutionResult(
+                        status="needs_manual",
+                        verification_mode=db_ver_mode,
+                        screenshot_path=shot,
+                        error_message=f"CAPTCHA di tab target: {mid_captcha}",
+                        captcha_detected=True,
+                        duration_ms=int((time.monotonic() - started) * 1000),
+                    )
                 shot = await self.safe_screenshot(
                     target_page,
                     self.build_screenshot_path(account_id, f"task{task_id}_action_fail", subdir="errors"),
@@ -863,14 +1416,15 @@ class PrSocialAdapter(SiteAdapter):
                 await capture_viewport_screenshot(target_page, proof_path)
                 logger.info("[%s] Screenshot bukti disimpan: %s", account_id, proof_path)
         finally:
-            try:
-                await target_page.close()
-            except Exception:
-                pass
-            try:
-                await page.bring_to_front()
-            except Exception:
-                pass
+            if not keep_target_tab_open:
+                try:
+                    await target_page.close()
+                except Exception:
+                    pass
+                try:
+                    await page.bring_to_front()
+                except Exception:
+                    pass
 
         # Return to pr.social tab and finalize submission
         if effective_mode == "auto_verify":
