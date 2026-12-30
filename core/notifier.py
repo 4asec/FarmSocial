@@ -110,6 +110,92 @@ def _format_live_stats_lines(
     return lines
 
 
+def _format_mmss(seconds: float) -> str:
+    total = max(0, int(round(seconds)))
+    mins, secs = divmod(total, 60)
+    return f"{mins:02d}:{secs:02d}"
+
+
+def _format_hm(seconds: float) -> str:
+    total = max(0, int(round(seconds)))
+    hours, rem = divmod(total, 3600)
+    mins = rem // 60
+    if hours > 0:
+        return f"{hours}j {mins:02d}m"
+    return f"{mins}m"
+
+
+def _format_schedule_lines(
+    runtime_info: dict[str, Any],
+    cfg: AppConfig,
+) -> list[str]:
+    schedules = runtime_info.get("account_schedules") or []
+    tz_label = runtime_info.get("timezone") or cfg.schedule.timezone
+    if not schedules:
+        return [f"Jadwal & Countdown ({tz_label}): tidak ada akun"]
+
+    lines = [f"Jadwal & Countdown ({tz_label}):"]
+    for item in schedules:
+        acc_id = item.get("account_id", "-")
+        state = item.get("state_label", "idle")
+        rem = item.get("remaining_sec")
+        daily_done = item.get("daily_done", 0)
+        daily_cap = item.get("daily_cap", cfg.limits.max_tasks_per_account_per_day)
+        batch_done = item.get("batch_done", 0)
+        batch_target = item.get("batch_target", cfg.cooldowns.batch_min_tasks)
+
+        if state == "jeda_batch":
+            detail = f"gerak lagi dalam {_format_mmss(rem or 0)}"
+        elif state == "istirahat_batch":
+            detail = f"istirahat selesai dalam {_format_mmss(rem or 0)}"
+        elif state == "rate_limit_jam":
+            detail = f"gerak lagi dalam {_format_mmss(rem or 0)}"
+        elif state == "daily_cap_tercapai":
+            detail = f"BERHENTI (reset dalam {_format_hm(rem or 0)})"
+        elif state == "running":
+            detail = "sedang mengeksekusi task"
+        elif state in ("paused", "challenge"):
+            detail = f"menunggu manual /resume {acc_id}"
+        elif state == "needs_login":
+            detail = "perlu login manual"
+        elif state == "disabled":
+            detail = "dinonaktifkan"
+        else:
+            detail = "siap"
+
+        lines.append(
+            f"- {acc_id} [{state}]: {detail} | harian={daily_done}/{daily_cap} | batch={batch_done}/{batch_target}"
+        )
+    return lines
+
+
+def log_telegram_error(exc: Optional[BaseException], *, source: str = "polling") -> bool:
+    """Log transient Telegram network/timeout errors as a single WARNING line without traceback.
+
+    Returns True if classified as transient network error, False otherwise.
+    """
+    if exc is None:
+        return False
+
+    exc_type = type(exc).__name__
+    transient_names = {"TimedOut", "NetworkError", "RetryAfter", "Conflict"}
+    is_transient = exc_type in transient_names
+    if not is_transient:
+        try:
+            from telegram.error import NetworkError, RetryAfter, TimedOut
+
+            is_transient = isinstance(exc, (TimedOut, NetworkError, RetryAfter))
+        except ImportError:
+            pass
+
+    if is_transient:
+        logger.warning("Telegram %s transient error: %s: %s", source, exc_type, exc)
+        return True
+
+    logger.error("Telegram %s error: %s: %s", source, exc_type, exc, exc_info=exc)
+    return False
+
+
 def _format_status_text(
     db: Database,
     cfg: AppConfig,
@@ -137,6 +223,8 @@ def _format_status_text(
         f"- challenge: {by_status.get('challenge', 0)}",
         f"- needs_login: {by_status.get('needs_login', 0)}",
         f"- disabled: {by_status.get('disabled', 0)}",
+        "",
+        *_format_schedule_lines(rt, cfg),
         "",
         *_format_live_stats_lines(live_stats, summary),
         "",
@@ -261,6 +349,7 @@ class TelegramNotifier:
             self._app.add_handler(CommandHandler("pause", self._cmd_pause))
             self._app.add_handler(CommandHandler("resume", self._cmd_resume))
             self._app.add_handler(CommandHandler("lastshot", self._cmd_lastshot))
+            self._app.add_error_handler(self._on_error)
 
             await self._app.initialize()
             await self._app.start()
@@ -268,6 +357,7 @@ class TelegramNotifier:
                 await self._app.updater.start_polling(
                     poll_interval=self.config.telegram.poll_interval_sec,
                     drop_pending_updates=True,
+                    error_callback=self._on_polling_error,
                 )
             self._started = True
             logger.info("Telegram bot aktif (admin_chat_id=%s).", self._admin_chat_id)
@@ -374,6 +464,17 @@ class TelegramNotifier:
                 await bot.send_message(chat_id=self._admin_chat_id, text=text[1024:4096])
         else:
             await bot.send_message(chat_id=self._admin_chat_id, text=text[:4096])
+
+    # ------------------------------------------------------------------
+    # Error handlers (suppress noisy tracebacks on transient polling errors)
+    # ------------------------------------------------------------------
+    async def _on_error(self, update: Any, context: Any) -> None:
+        err = getattr(context, "error", None)
+        log_telegram_error(err, source="handler")
+
+    @staticmethod
+    def _on_polling_error(exc: BaseException) -> None:
+        log_telegram_error(exc, source="polling")
 
     # ------------------------------------------------------------------
     # Command handlers

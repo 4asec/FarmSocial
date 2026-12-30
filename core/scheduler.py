@@ -8,7 +8,7 @@ import logging
 import os
 import random
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -133,6 +133,54 @@ def _rank_queued_tasks(queued: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return sorted(queued, key=_sort_key)
 
 
+def seconds_until_next_midnight(tz_name: str = "Asia/Jakarta", now: Optional[datetime] = None) -> float:
+    """Seconds remaining until next 00:00 in the configured timezone."""
+    try:
+        tz = ZoneInfo(tz_name)
+    except ZoneInfoNotFoundError:
+        tz = None
+    current = now.astimezone(tz) if (now and tz) else (now or datetime.now(tz))
+    next_midnight = (current + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    return max(0.0, (next_midnight - current).total_seconds())
+
+
+def get_seconds_until_hourly_slot(
+    db: Database,
+    account_id: str,
+    max_actions_per_hour: int,
+    *,
+    now_utc: Optional[datetime] = None,
+) -> float:
+    """Compute seconds until the rolling 1-hour window opens a slot again."""
+    now = now_utc or datetime.now(timezone.utc)
+    cutoff = (now - timedelta(hours=1)).isoformat(timespec="seconds")
+    with db.connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT created_at FROM actions
+            WHERE account_id = ?
+              AND status = 'ok'
+              AND action_type IN ('execute_task', 'confirm', 'upload_proof')
+              AND created_at >= ?
+            ORDER BY created_at ASC
+            """,
+            (account_id, cutoff),
+        ).fetchall()
+    if len(rows) < max_actions_per_hour:
+        return 0.0
+    # Wait until enough oldest entries age out of the 1-hour window
+    idx = max(0, len(rows) - max_actions_per_hour)
+    oldest_raw = rows[idx]["created_at"]
+    try:
+        oldest_dt = datetime.fromisoformat(oldest_raw)
+        if oldest_dt.tzinfo is None:
+            oldest_dt = oldest_dt.replace(tzinfo=timezone.utc)
+        unlock_at = oldest_dt + timedelta(hours=1)
+        return max(0.0, (unlock_at - now).total_seconds())
+    except ValueError:
+        return 60.0
+
+
 class FarmScheduler:
     """Coordinates isolated Playwright workers across READY ('active') accounts."""
 
@@ -178,6 +226,8 @@ class FarmScheduler:
         self._next_eligible_at: dict[str, float] = {}
         self._batch_done: dict[str, int] = {}
         self._batch_target: dict[str, int] = {}
+        self._account_states: dict[str, dict[str, Any]] = {}
+        self._cap_log_guard: dict[str, tuple[str, str, float]] = {}
         self._warned_sites: set[str] = set()
         self._running = False
         self._last_cleanup_ts = 0.0
@@ -204,6 +254,92 @@ class FarmScheduler:
             logger.debug("Gagal mengambil live stats pr.social via CDP: %s", exc)
         return self._last_live_stats
 
+    def _set_account_state(
+        self,
+        account_id: str,
+        state_label: str,
+        *,
+        delay_sec: Optional[float] = None,
+        next_run_at: Optional[float] = None,
+        daily_done: Optional[int] = None,
+        daily_cap: Optional[int] = None,
+    ) -> None:
+        if account_id not in self._batch_target:
+            self._batch_target[account_id] = self._pick_batch_target()
+        computed_next = next_run_at
+        if computed_next is None and delay_sec is not None:
+            computed_next = time.time() + max(0.0, delay_sec)
+        self._account_states[account_id] = {
+            "account_id": account_id,
+            "state_label": state_label,
+            "next_run_at": computed_next,
+            "batch_done": self._batch_done.get(account_id, 0),
+            "batch_target": self._batch_target[account_id],
+            "daily_done": daily_done,
+            "daily_cap": daily_cap,
+        }
+
+    def get_account_schedules(self) -> list[dict[str, Any]]:
+        """Build real-time per-account schedule snapshots for Telegram /status."""
+        now_epoch = time.time()
+        tz_name = self.config.schedule.timezone
+        schedules: list[dict[str, Any]] = []
+
+        for acc in self.db.list_accounts():
+            acc_id = acc["id"]
+            db_status = acc["status"]
+            today_stats = self.db.get_today_account_stats(acc_id)
+            daily_done = int(today_stats["tasks_completed"])
+            daily_cap = get_account_daily_cap(
+                acc,
+                self.config.limits.max_tasks_per_account_per_day,
+                cli_override=self.daily_cap_override,
+            )
+            batch_done = self._batch_done.get(acc_id, 0)
+            batch_target = self._batch_target.get(acc_id, self.config.cooldowns.batch_min_tasks)
+
+            cached = self._account_states.get(acc_id) or {}
+            next_run_at: Optional[float] = cached.get("next_run_at")
+
+            if db_status in ("paused", "challenge", "needs_login", "disabled"):
+                state_label = db_status
+                next_run_at = None
+            elif acc_id in self._busy_accounts:
+                state_label = "running"
+                next_run_at = None
+            elif daily_done >= daily_cap:
+                state_label = "daily_cap_tercapai"
+                next_run_at = now_epoch + seconds_until_next_midnight(tz_name)
+            else:
+                hourly_limit = self.config.limits.max_actions_per_hour
+                hourly_count = self.db.count_actions_last_hour(acc_id)
+                if hourly_count >= hourly_limit:
+                    state_label = "rate_limit_jam"
+                    rem = get_seconds_until_hourly_slot(self.db, acc_id, hourly_limit)
+                    next_run_at = now_epoch + rem
+                elif cached.get("state_label") in ("jeda_batch", "istirahat_batch"):
+                    state_label = cached["state_label"]
+                else:
+                    state_label = "idle"
+                    next_run_at = None
+
+            remaining_sec = max(0.0, next_run_at - now_epoch) if next_run_at is not None else None
+            schedules.append(
+                {
+                    "account_id": acc_id,
+                    "db_status": db_status,
+                    "state_label": state_label,
+                    "next_run_at": next_run_at,
+                    "remaining_sec": remaining_sec,
+                    "batch_done": batch_done,
+                    "batch_target": batch_target,
+                    "daily_done": daily_done,
+                    "daily_cap": daily_cap,
+                    "timezone": tz_name,
+                }
+            )
+        return schedules
+
     def get_runtime_status(self) -> dict[str, Any]:
         in_hours, label = is_within_active_hours(self.config.schedule)
         return {
@@ -215,6 +351,8 @@ class FarmScheduler:
             "active_hours_label": (
                 f"{label} (diabaikan)" if self.ignore_active_hours else label
             ),
+            "timezone": self.config.schedule.timezone,
+            "account_schedules": self.get_account_schedules(),
         }
 
     def request_stop(self) -> None:
@@ -231,8 +369,8 @@ class FarmScheduler:
         high = self.config.cooldowns.batch_max_tasks
         return random.randint(low, high)
 
-    def _next_batch_cooldown(self, account_id: str, *, count_task: bool = True) -> tuple[float, str]:
-        """Return (cooldown_seconds, log_summary) implementing 5-8 task batch/burst pacing."""
+    def _next_batch_cooldown(self, account_id: str, *, count_task: bool = True) -> tuple[float, str, str]:
+        """Return (cooldown_seconds, log_summary, state_label) implementing 5-8 task batch pacing."""
         if account_id not in self._batch_target:
             self._batch_target[account_id] = self._pick_batch_target()
         done = self._batch_done.get(account_id, 0)
@@ -240,7 +378,7 @@ class FarmScheduler:
 
         if not count_task:
             delay = self._random_task_cooldown()
-            return delay, f"batch={done}/{target} jeda={delay:.1f}s"
+            return delay, f"batch={done}/{target} jeda={delay:.1f}s", "jeda_batch"
 
         done += 1
         if done >= target:
@@ -251,11 +389,11 @@ class FarmScheduler:
             label = f"batch_selesai={done}/{target} istirahat={rest:.1f}s"
             self._batch_done[account_id] = 0
             self._batch_target[account_id] = self._pick_batch_target()
-            return rest, label
+            return rest, label, "istirahat_batch"
 
         self._batch_done[account_id] = done
         delay = self._random_task_cooldown()
-        return delay, f"batch={done}/{target} jeda={delay:.1f}s"
+        return delay, f"batch={done}/{target} jeda={delay:.1f}s", "jeda_batch"
 
     def _error_screenshot_path(self, account_id: str, tag: str) -> Path:
         safe_acc = sanitize_filename_part(account_id, "account")
@@ -303,7 +441,8 @@ class FarmScheduler:
             account_id=account_id,
         )
 
-    def _is_account_capped(self, account: dict[str, Any]) -> tuple[bool, str]:
+    def _check_account_limit(self, account: dict[str, Any]) -> tuple[Optional[str], str, float]:
+        """Return (limit_kind, reason, wait_seconds) where limit_kind is None | 'daily_cap_tercapai' | 'rate_limit_jam'."""
         account_id = account["id"]
         daily_cap = get_account_daily_cap(
             account,
@@ -313,14 +452,34 @@ class FarmScheduler:
         today_stats = self.db.get_today_account_stats(account_id)
         done_today = int(today_stats["tasks_completed"])
         if done_today >= daily_cap:
-            return True, f"daily_cap tercapai ({done_today}/{daily_cap})"
+            wait_sec = seconds_until_next_midnight(self.config.schedule.timezone)
+            return "daily_cap_tercapai", f"daily_cap tercapai ({done_today}/{daily_cap})", wait_sec
 
         hourly_limit = self.config.limits.max_actions_per_hour
         hourly_count = self.db.count_actions_last_hour(account_id)
         if hourly_count >= hourly_limit:
-            return True, f"max_actions_per_hour tercapai ({hourly_count}/{hourly_limit})"
+            wait_sec = get_seconds_until_hourly_slot(self.db, account_id, hourly_limit)
+            return "rate_limit_jam", f"max_actions_per_hour tercapai ({hourly_count}/{hourly_limit})", max(15.0, wait_sec)
 
-        return False, ""
+        return None, "", 0.0
+
+    def _is_account_capped(self, account: dict[str, Any]) -> tuple[bool, str]:
+        kind, reason, _wait = self._check_account_limit(account)
+        return kind is not None, reason
+
+    def _should_log_limit(self, account_id: str, limit_kind: str) -> bool:
+        """Log entering a cap/rate-limit once, then at most once per hour until next day."""
+        try:
+            tz = ZoneInfo(self.config.schedule.timezone)
+        except ZoneInfoNotFoundError:
+            tz = None
+        today_key = datetime.now(tz).date().isoformat()
+        now_mono = time.monotonic()
+        prev = self._cap_log_guard.get(account_id)
+        if prev is None or prev[0] != today_key or prev[1] != limit_kind or (now_mono - prev[2]) >= 3600.0:
+            self._cap_log_guard[account_id] = (today_key, limit_kind, now_mono)
+            return True
+        return False
 
     def _build_adapter(self, account: dict[str, Any]) -> Optional[Any]:
         site_key = normalize_site_key(account["site"])
@@ -370,11 +529,16 @@ class FarmScheduler:
                 if not fresh or fresh["status"] != "active":
                     return
 
-                capped, cap_reason = self._is_account_capped(fresh)
-                if capped:
-                    logger.info("[%s] Melewati giliran: %s", account_id, cap_reason)
-                    cooldown_sec = max(60.0, float(self.config.concurrency.queue_poll_interval_seconds))
+                limit_kind, cap_reason, wait_sec = self._check_account_limit(fresh)
+                if limit_kind is not None:
+                    self._set_account_state(account_id, limit_kind, delay_sec=wait_sec)
+                    if self._should_log_limit(account_id, limit_kind):
+                        logger.info("[%s] Melewati giliran: %s", account_id, cap_reason)
+                    cooldown_sec = min(max(60.0, wait_sec), 3600.0)
                     return
+
+                self._cap_log_guard.pop(account_id, None)
+                self._set_account_state(account_id, "running")
 
                 adapter = self._build_adapter(fresh)
                 if adapter is None:
@@ -667,6 +831,8 @@ class FarmScheduler:
                 # Do NOT touch consecutive_failures or _batch_done; move promptly to the next task
                 done = self._batch_done.get(account_id, 0)
                 target = self._batch_target.get(account_id, self.config.cooldowns.batch_min_tasks)
+                short_delay = random.uniform(1.0, 2.5)
+                self._set_account_state(account_id, "jeda_batch", delay_sec=short_delay)
                 logger.info(
                     "[%s] Task #%d dilewati (%s) batch=%d/%d — lanjut tugas berikutnya",
                     account_id,
@@ -675,12 +841,13 @@ class FarmScheduler:
                     done,
                     target,
                 )
-                return random.uniform(1.0, 2.5)
+                return short_delay
 
             self.db.reset_account_failures(account_id)
 
             count_in_batch = result.status in ("completed", "verified") and not self.dry_run
-            cooldown, batch_label = self._next_batch_cooldown(account_id, count_task=count_in_batch)
+            cooldown, batch_label, state_label = self._next_batch_cooldown(account_id, count_task=count_in_batch)
+            self._set_account_state(account_id, state_label, delay_sec=cooldown)
             logger.info(
                 "[%s] Task #%d selesai status=%s dry_run=%s %s",
                 account_id,
@@ -832,10 +999,22 @@ class FarmScheduler:
                             continue
                         if now_mono < self._next_eligible_at.get(acc_id, 0.0):
                             continue
+
+                        # Pre-check caps BEFORE dispatching a worker to prevent spam logs
+                        limit_kind, cap_reason, wait_sec = self._check_account_limit(account)
+                        if limit_kind is not None:
+                            self._set_account_state(acc_id, limit_kind, delay_sec=wait_sec)
+                            if self._should_log_limit(acc_id, limit_kind):
+                                logger.info("[%s] %s — menunda cek berikutnya.", acc_id, cap_reason)
+                            self._next_eligible_at[acc_id] = now_mono + min(max(60.0, wait_sec), 3600.0)
+                            continue
+
+                        self._cap_log_guard.pop(acc_id, None)
                         if len(self._busy_accounts) >= self.config.concurrency.max_concurrent_workers:
                             break
 
                         self._busy_accounts.add(acc_id)
+                        self._set_account_state(acc_id, "running")
                         worker_task = asyncio.create_task(
                             self._run_account_worker(account),
                             name=f"worker-{acc_id}",

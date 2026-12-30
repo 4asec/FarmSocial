@@ -48,7 +48,7 @@ class ConcurrencyConfig(BaseModel):
 
 class LimitsConfig(BaseModel):
     max_tasks_per_account_per_day: int = Field(default=50, ge=1)
-    max_actions_per_hour: int = Field(default=12, ge=1)
+    max_actions_per_hour: int = Field(default=20, ge=1)
     max_consecutive_failures: int = Field(default=3, ge=1)
 
 
