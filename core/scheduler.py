@@ -21,6 +21,7 @@ from core.browser import (
     ProfileLockError,
     capture_viewport_screenshot,
     cleanup_screenshots,
+    resolve_account_cdp_url,
 )
 from core.config import AppConfig, ScheduleConfig, normalize_site_key
 from core.db import Database
@@ -211,13 +212,19 @@ class FarmScheduler:
             self.db,
             status_provider=self.get_runtime_status,
             live_stats_provider=self.fetch_live_stats,
+            wallet_stats_provider=self.get_refreshed_wallet_summary,
         )
         if self.notifier.status_provider is None:
             self.notifier.status_provider = self.get_runtime_status
         if self.notifier.live_stats_provider is None:
             self.notifier.live_stats_provider = self.fetch_live_stats
+        if self.notifier.wallet_stats_provider is None:
+            self.notifier.wallet_stats_provider = self.get_refreshed_wallet_summary
 
         self._last_live_stats: Optional[dict[str, Any]] = None
+        self._wallet_stats_cache: dict[str, dict[str, Any]] = {}
+        self._wallet_stats_updated_at: dict[str, float] = {}
+        self._wallet_refresh_interval_sec = 1200.0  # 20 min
 
         self._semaphore = asyncio.Semaphore(config.concurrency.max_concurrent_workers)
         self._stop_event = asyncio.Event()
@@ -234,6 +241,92 @@ class FarmScheduler:
         self._last_daily_report_date: Optional[str] = None
         self._errors_dir = config.screenshots_path / "errors"
         self._errors_dir.mkdir(parents=True, exist_ok=True)
+
+    async def refresh_wallet_stats(self, *, force: bool = False) -> dict[str, dict[str, Any]]:
+        """Opportunistically refresh per-account pr.social/wallet stats over CDP (read-only)."""
+        now_mono = time.monotonic()
+        try:
+            from adapters.pr_social import fetch_wallet_stats_cdp
+        except ImportError:
+            return dict(self._wallet_stats_cache)
+
+        for acc in self.db.list_accounts():
+            acc_id = acc["id"]
+            if normalize_site_key(acc.get("site", "")) != "pr_social":
+                continue
+            if acc_id in self._busy_accounts:
+                continue
+            last_ts = self._wallet_stats_updated_at.get(acc_id, 0.0)
+            if not force and last_ts > 0 and (now_mono - last_ts) < self._wallet_refresh_interval_sec:
+                continue
+            cdp_url = resolve_account_cdp_url(acc)
+            if not cdp_url:
+                continue
+            try:
+                stats = await fetch_wallet_stats_cdp(cdp_url, timeout_sec=6.0)
+                if stats:
+                    self._wallet_stats_cache[acc_id] = stats
+                    self._wallet_stats_updated_at[acc_id] = now_mono
+            except Exception as exc:
+                logger.debug("[%s] Gagal refresh wallet stats: %s", acc_id, exc)
+        return dict(self._wallet_stats_cache)
+
+    def get_wallet_summary(self) -> dict[str, Any]:
+        """Aggregate per-account wallet stats and combined totals across all accounts."""
+        accounts_out: list[dict[str, Any]] = []
+        total_avail = 0.0
+        total_pend = 0.0
+        total_wd = 0.0
+
+        for acc in self.db.list_accounts():
+            acc_id = acc["id"]
+            if normalize_site_key(acc.get("site", "")) != "pr_social":
+                continue
+            cached = self._wallet_stats_cache.get(acc_id)
+            if cached:
+                avail = float(cached.get("available_usd") or 0.0)
+                pend = float(cached.get("pending_wd_usd") or 0.0)
+                wd = float(cached.get("withdrawn_usd") or 0.0)
+                life = float(cached.get("lifetime_earned_usd") or (avail + pend + wd))
+                total_avail += avail
+                total_pend += pend
+                total_wd += wd
+                accounts_out.append(
+                    {
+                        "account_id": acc_id,
+                        "available_usd": avail,
+                        "pending_wd_usd": pend,
+                        "withdrawn_usd": wd,
+                        "lifetime_earned_usd": life,
+                        "fetched_at": cached.get("fetched_at"),
+                        "loaded": True,
+                    }
+                )
+            else:
+                accounts_out.append(
+                    {
+                        "account_id": acc_id,
+                        "loaded": False,
+                    }
+                )
+
+        total_avail = round(total_avail, 6)
+        total_pend = round(total_pend, 6)
+        total_wd = round(total_wd, 6)
+        grand_total = round(total_avail + total_pend + total_wd, 6)
+
+        return {
+            "accounts": accounts_out,
+            "total_available_usd": total_avail,
+            "total_pending_wd_usd": total_pend,
+            "total_withdrawn_usd": total_wd,
+            "grand_total_usd": grand_total,
+        }
+
+    async def get_refreshed_wallet_summary(self, *, force: bool = True) -> dict[str, Any]:
+        """Refresh idle account wallets (e.g. for Telegram /saldo) and return aggregated summary."""
+        await self.refresh_wallet_stats(force=force)
+        return self.get_wallet_summary()
 
     async def fetch_live_stats(self) -> Optional[dict[str, Any]]:
         """Return live pr.social stats over CDP (read-only), falling back to last cached snapshot."""
@@ -353,6 +446,7 @@ class FarmScheduler:
             ),
             "timezone": self.config.schedule.timezone,
             "account_schedules": self.get_account_schedules(),
+            "wallet_summary": self.get_wallet_summary(),
         }
 
     def request_stop(self) -> None:
@@ -984,6 +1078,7 @@ class FarmScheduler:
                 cycles += 1
                 self._maybe_cleanup_screenshots()
                 await self._maybe_send_daily_report()
+                await self.refresh_wallet_stats(force=False)
 
                 in_hours, hours_label = is_within_active_hours(self.config.schedule)
                 if not in_hours and not self.ignore_active_hours:

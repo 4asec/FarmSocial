@@ -17,6 +17,7 @@ import json
 import logging
 import re
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urljoin
@@ -90,6 +91,20 @@ PR_SOCIAL_SELECTORS: dict[str, tuple[str, ...]] = {
         "aside.s-task a:has-text('Tampilkan tugas lain')",
         "aside.s-task button:has-text('Show another task')",
         "aside.s-task a:has-text('Show another task')",
+    ),
+    "open_active_task_buttons": (
+        "aside.s-task button:has-text('Buka tugas tersebut')",
+        "aside.s-task a:has-text('Buka tugas tersebut')",
+        "aside.s-task button:has-text('Open that task')",
+        "aside.s-task button:has-text('Open active task')",
+    ),
+    "open_profile_buttons": (
+        "aside.s-task a[href*='instagram.com']",
+        "aside.s-task button:has-text('Buka profil dan ikuti')",
+        "aside.s-task a:has-text('Buka profil dan ikuti')",
+        "aside.s-task button:has-text('Open profile and follow')",
+        "aside.s-task a:has-text('Open profile and follow')",
+        "aside.s-task a[target='_blank'][href^='http']:not([href*='pr.social'])",
     ),
     "target_links": (
         "aside.s-task a[href*='instagram.com']",
@@ -214,6 +229,18 @@ TEXT_PATTERNS: dict[str, Any] = {
         "tinjauan manual",
         "manual review",
     ),
+    "in_progress_markers": (
+        "sedang dikerjakan",
+        "in progress",
+        "batalkan tugas",
+        "cancel task",
+    ),
+    "other_active_task_markers": (
+        "anda masih memiliki tugas lain yang sedang dikerjakan",
+        "buka tugas tersebut",
+        "you still have another task in progress",
+        "open that task",
+    ),
     "pending_verification_markers": (
         "follow anda sedang diperiksa",
         "mohon tunggu beberapa menit",
@@ -297,6 +324,22 @@ TEXT_PATTERNS: dict[str, Any] = {
     ),
     "live_pending_re": re.compile(
         r"(?:sedang ditinjau|under review|pending review)\s*[:\-]?\s*([\d,.]+)",
+        re.IGNORECASE,
+    ),
+    "wallet_available_re": re.compile(
+        r"(?:saldo|balance)\b.{0,120}?\$\s*(\d+(?:[.,]\d+)?)",
+        re.IGNORECASE | re.DOTALL,
+    ),
+    "wallet_pending_re": re.compile(
+        r"(?:dalam pencairan|pending withdrawal|in withdrawal|processing)\s*\$\s*(\d+(?:[.,]\d+)?)",
+        re.IGNORECASE,
+    ),
+    "wallet_withdrawn_re": re.compile(
+        r"(?:dicairkan|withdrawn|paid out)\s*\$\s*(\d+(?:[.,]\d+)?)",
+        re.IGNORECASE,
+    ),
+    "wallet_lifetime_re": re.compile(
+        r"(?:penghasilan|earnings?|earned)\s*\$\s*(\d+(?:[.,]\d+)?)",
         re.IGNORECASE,
     ),
     "live_balance_re": re.compile(
@@ -416,6 +459,19 @@ def _check_follow_only_auto_verify(
     return None
 
 
+def _is_task_in_progress(panel_text: str) -> bool:
+    """Detect when the right-hand panel is already in 'Sedang dikerjakan' state."""
+    lower = (panel_text or "").lower()
+    if any(m in lower for m in TEXT_PATTERNS["other_active_task_markers"]):
+        return False
+    return any(m in lower for m in TEXT_PATTERNS["in_progress_markers"])
+
+
+def _has_other_active_task_notice(panel_text: str) -> bool:
+    lower = (panel_text or "").lower()
+    return any(m in lower for m in TEXT_PATTERNS["other_active_task_markers"])
+
+
 def _is_pending_verification(panel_text: str, *, has_show_another_button: bool = False) -> Optional[str]:
     """Detect 'Follow Anda sedang diperiksa' / 'Tampilkan tugas lain' pending state."""
     if has_show_another_button:
@@ -510,6 +566,65 @@ def parse_live_stats_text(
         "balance_usd": balance_usd,
         "pending_review_count": pending_review_count,
         "source_url": source_url,
+    }
+
+
+def parse_wallet_stats_text(
+    main_text: str,
+    *,
+    h_money_text: str = "",
+    h_stats_text: str = "",
+    source_url: str = "",
+) -> Optional[dict[str, Any]]:
+    """Parse live pr.social/wallet balances safely for both active and brand-new accounts."""
+    def _parse_usd(raw: str) -> float:
+        return float(raw.replace(",", ".").strip())
+
+    available_usd: Optional[float] = None
+    if h_money_text:
+        m = TEXT_PATTERNS["wallet_available_re"].search(h_money_text) or TEXT_PATTERNS["reward_re"].search(h_money_text)
+        if m:
+            available_usd = _parse_usd(m.group(1))
+    if available_usd is None and main_text:
+        m = TEXT_PATTERNS["wallet_available_re"].search(main_text)
+        if m:
+            available_usd = _parse_usd(m.group(1))
+
+    stats_blob = h_stats_text or main_text or ""
+    pending_wd_usd: Optional[float] = None
+    withdrawn_usd: Optional[float] = None
+    lifetime_earned_usd: Optional[float] = None
+
+    m_pend = TEXT_PATTERNS["wallet_pending_re"].search(stats_blob)
+    if m_pend:
+        pending_wd_usd = _parse_usd(m_pend.group(1))
+    m_wd = TEXT_PATTERNS["wallet_withdrawn_re"].search(stats_blob)
+    if m_wd:
+        withdrawn_usd = _parse_usd(m_wd.group(1))
+    m_life = TEXT_PATTERNS["wallet_lifetime_re"].search(stats_blob)
+    if m_life:
+        lifetime_earned_usd = _parse_usd(m_life.group(1))
+
+    if (
+        available_usd is None
+        and pending_wd_usd is None
+        and withdrawn_usd is None
+        and lifetime_earned_usd is None
+    ):
+        return None
+
+    avail = round(available_usd or 0.0, 6)
+    pend = round(pending_wd_usd or 0.0, 6)
+    wd = round(withdrawn_usd or 0.0, 6)
+    life = round(lifetime_earned_usd if lifetime_earned_usd is not None else (avail + pend + wd), 6)
+
+    return {
+        "available_usd": avail,
+        "pending_wd_usd": pend,
+        "withdrawn_usd": wd,
+        "lifetime_earned_usd": life,
+        "source_url": source_url,
+        "fetched_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
 
 
@@ -779,6 +894,8 @@ class PrSocialAdapter(SiteAdapter):
         if isinstance(existing, str) and existing.startswith("http") and "pr.social" not in existing:
             return existing
 
+        # target_links is strictly scoped inside aside.s-task, so legitimate targets
+        # like https://www.instagram.com/prsocial.app/ are allowed!
         for selector in PR_SOCIAL_SELECTORS["target_links"]:
             try:
                 loc = page.locator(selector)
@@ -786,11 +903,61 @@ class PrSocialAdapter(SiteAdapter):
                 for idx in range(min(count, 10)):
                     item = loc.nth(idx)
                     href = await item.get_attribute("href")
-                    if href and "pr.social" not in href and "prsocial.app" not in href:
+                    if href and "pr.social" not in href:
                         return urljoin(self.site_config.base_url, href)
             except Exception:
                 continue
         return None
+
+    async def _extract_panel_username(self, page: Any) -> Optional[str]:
+        """Read @username currently displayed in aside.s-task header (useful after switching active task)."""
+        try:
+            el = page.locator("aside.s-task div.tk-h p bdi").first
+            if await el.count() > 0:
+                txt = (await el.inner_text() or "").strip()
+                if txt.startswith("@"):
+                    return txt
+        except Exception:
+            pass
+        return None
+
+    async def _open_profile_from_panel(
+        self,
+        page: Any,
+        context: Any,
+        task: dict[str, Any],
+        *,
+        username: Optional[str] = None,
+    ) -> tuple[Optional[Any], Optional[str]]:
+        """Fallback: locate 'Buka profil dan ikuti' link/button inside aside.s-task and open it."""
+        # 1. Try direct href inside aside.s-task first (most reliable, never steals focus)
+        url = await self._extract_target_url(page, task)
+        if url and "pr.social" not in url and url.rstrip("/") != "https://www.instagram.com":
+            return None, url
+
+        # 2. Fallback: click visible 'Buka profil dan ikuti' control and watch for a new tab
+        open_btn = await self._find_first_visible(page, PR_SOCIAL_SELECTORS["open_profile_buttons"])
+        if open_btn is not None:
+            href = None
+            try:
+                href = await open_btn.get_attribute("href")
+            except Exception:
+                pass
+            if href and "pr.social" not in href and href.rstrip("/") != "https://www.instagram.com":
+                return None, urljoin(self.site_config.base_url, href)
+
+            before = list(context.pages)
+            try:
+                await open_btn.click()
+                for _ in range(6):
+                    await page.wait_for_timeout(500)
+                    opened = self._find_opened_target_tab(context, before, username=username)
+                    if opened is not None:
+                        return opened, getattr(opened, "url", None)
+            except Exception as exc:
+                logger.debug("Gagal klik tombol 'Buka profil dan ikuti': %s", exc)
+
+        return None, None
 
     async def _wait_for_countdown(self, page: Any, max_wait_sec: int) -> None:
         """Wait until any 'Periksa dalam ... dtk' countdown completes."""
@@ -848,12 +1015,10 @@ class PrSocialAdapter(SiteAdapter):
         *,
         timeout_sec: int = 30,
     ) -> tuple[str, Optional[Any], str]:
-        """Poll Instagram SPA every 1s until <header> follow/following action button is visible."""
-        try:
-            await target_page.bring_to_front()
-        except Exception:
-            pass
+        """Poll Instagram SPA every 1s until <header> follow/following action button is visible.
 
+        Runs silently in the background without stealing OS window focus.
+        """
         deadline = time.monotonic() + max(5, timeout_sec)
         while time.monotonic() < deadline:
             state, btn, label = await self.inspect_ig_follow_state(target_page)
@@ -1308,26 +1473,28 @@ class PrSocialAdapter(SiteAdapter):
             )
 
         # Mandatory pre-check: Follow Only + Auto-Verify (BEFORE clicking 'Mulai')
-        unsupported_reason = _check_follow_only_auto_verify(
-            str(meta.get("action_label") or task.get("title") or ""),
-            panel_text,
-            has_file_input=has_file_input,
-            require_auto_marker=True,
-        )
-        if unsupported_reason:
-            logger.info(
-                "[%s] Task=%s dilewati (unsupported_requirement sebelum Mulai): %s",
-                account_id,
-                task_id,
-                unsupported_reason,
+        # Skip only when switching to an already active task ('Buka tugas tersebut') or already 'Sedang dikerjakan'
+        if not _has_other_active_task_notice(panel_text) and not _is_task_in_progress(panel_text):
+            unsupported_reason = _check_follow_only_auto_verify(
+                str(meta.get("action_label") or task.get("title") or ""),
+                panel_text,
+                has_file_input=has_file_input,
+                require_auto_marker=True,
             )
-            return TaskExecutionResult(
-                status="skipped",
-                verification_mode="unknown",
-                detail=f"unsupported_requirement: {unsupported_reason}",
-                error_message="unsupported_requirement",
-                duration_ms=int((time.monotonic() - started) * 1000),
-            )
+            if unsupported_reason:
+                logger.info(
+                    "[%s] Task=%s dilewati (unsupported_requirement sebelum Mulai): %s",
+                    account_id,
+                    task_id,
+                    unsupported_reason,
+                )
+                return TaskExecutionResult(
+                    status="skipped",
+                    verification_mode="unknown",
+                    detail=f"unsupported_requirement: {unsupported_reason}",
+                    error_message="unsupported_requirement",
+                    duration_ms=int((time.monotonic() - started) * 1000),
+                )
 
         # Detect verification mode from detail panel
         detected_mode = _infer_verification_mode(panel_text, has_file_input=has_file_input)
@@ -1366,12 +1533,35 @@ class PrSocialAdapter(SiteAdapter):
                 duration_ms=int((time.monotonic() - started) * 1000),
             )
 
-        # Live mode: click 'Mulai' and detect whether it opened a new target tab or revealed a link
+        # Live mode: handle already in-progress task, other active task banner, or click 'Mulai'
         context = page.context
         before_pages = list(context.pages)
         popup_target_page: Optional[Any] = None
 
-        if start_btn:
+        # Case 1: 'Anda masih memiliki tugas lain yang sedang dikerjakan' -> click 'Buka tugas tersebut'
+        if _has_other_active_task_notice(panel_text):
+            open_active_btn = await self._find_first_visible(page, PR_SOCIAL_SELECTORS["open_active_task_buttons"])
+            if open_active_btn is not None:
+                logger.info("[%s] Terdeteksi tugas aktif lain — mengklik 'Buka tugas tersebut'.", account_id)
+                await self.human_delay(0.6, 1.2)
+                await open_active_btn.click()
+                await page.wait_for_timeout(1200)
+                panel_text, has_file_input = await self._get_detail_panel_text(page)
+                active_user = await self._extract_panel_username(page)
+                if active_user:
+                    username = active_user
+                target_url = await self._extract_target_url(page, task) or target_url
+                start_btn = None
+
+        already_in_progress = _is_task_in_progress(panel_text)
+        if already_in_progress:
+            logger.info("[%s] Task=%s sudah berstatus 'Sedang dikerjakan' — lewati tombol Mulai.", account_id, task_id)
+            active_user = await self._extract_panel_username(page)
+            if active_user:
+                username = active_user
+            popup_target_page = self._find_opened_target_tab(context, [], username=username)
+            target_url = await self._extract_target_url(page, task) or target_url
+        elif start_btn:
             await self.human_delay(1.0, 2.5)
             await start_btn.click()
             await page.wait_for_timeout(1500)
@@ -1381,6 +1571,19 @@ class PrSocialAdapter(SiteAdapter):
                 username=username,
             )
             panel_text, has_file_input = await self._get_detail_panel_text(page)
+
+            # Check if clicking Mulai surfaced 'Anda masih memiliki tugas lain yang sedang dikerjakan'
+            if _has_other_active_task_notice(panel_text):
+                open_active_btn = await self._find_first_visible(page, PR_SOCIAL_SELECTORS["open_active_task_buttons"])
+                if open_active_btn is not None:
+                    logger.info("[%s] Tugas aktif lain terdeteksi sesudah Mulai — mengklik 'Buka tugas tersebut'.", account_id)
+                    await open_active_btn.click()
+                    await page.wait_for_timeout(1200)
+                    panel_text, has_file_input = await self._get_detail_panel_text(page)
+                    active_user = await self._extract_panel_username(page)
+                    if active_user:
+                        username = active_user
+
             # Post-check pending_verification AFTER clicking 'Mulai' (do NOT click anything)
             pending_after = await self._check_pending_verification_panel(page, panel_text)
             if pending_after and popup_target_page is None:
@@ -1422,13 +1625,38 @@ class PrSocialAdapter(SiteAdapter):
                 effective_mode = "screenshot_proof"
                 db_ver_mode = "screenshot"
 
+        # Fallback: wait briefly & inspect 'Buka profil dan ikuti' link/button inside aside.s-task
+        if popup_target_page is None and (not target_url or "pr.social" in target_url):
+            for _ in range(4):
+                await page.wait_for_timeout(700)
+                popup_target_page = self._find_opened_target_tab(
+                    context,
+                    before_pages,
+                    username=username,
+                )
+                if popup_target_page is not None:
+                    break
+                fb_page, fb_url = await self._open_profile_from_panel(
+                    page,
+                    context,
+                    task,
+                    username=username,
+                )
+                if fb_page is not None:
+                    popup_target_page = fb_page
+                    break
+                if fb_url:
+                    target_url = fb_url
+                    break
+
         if popup_target_page is not None:
             target_page = popup_target_page
-            logger.info("[%s] Tab target terdeteksi setelah Mulai: %s", account_id, getattr(target_page, "url", ""))
+            logger.info("[%s] Tab target terdeteksi: %s", account_id, getattr(target_page, "url", ""))
         elif target_url and "pr.social" not in target_url and target_url.rstrip("/") != "https://www.instagram.com":
             target_page = await context.new_page()
             timeout_ms = int(self.site_config.verification_timeout_sec * 1000)
             await target_page.goto(target_url, wait_until="domcontentloaded", timeout=timeout_ms)
+            logger.info("[%s] Membuka URL target dari panel tugas: %s", account_id, target_url)
         else:
             shot = await self.safe_screenshot(
                 page,
@@ -1449,10 +1677,6 @@ class PrSocialAdapter(SiteAdapter):
         try:
             try:
                 await target_page.wait_for_load_state("domcontentloaded", timeout=30000)
-            except Exception:
-                pass
-            try:
-                await target_page.bring_to_front()
             except Exception:
                 pass
 
@@ -1534,10 +1758,6 @@ class PrSocialAdapter(SiteAdapter):
             if not keep_target_tab_open:
                 try:
                     await target_page.close()
-                except Exception:
-                    pass
-                try:
-                    await page.bring_to_front()
                 except Exception:
                     pass
 
@@ -1685,4 +1905,69 @@ async def fetch_pr_social_live_stats_cdp(
         return await asyncio.wait_for(_run(), timeout=timeout_sec)
     except Exception as exc:
         logger.debug("fetch_pr_social_live_stats_cdp gagal/timeout: %s", exc)
+        return None
+
+
+async def fetch_wallet_stats_cdp(
+    cdp_url: str,
+    *,
+    timeout_sec: float = 6.0,
+) -> Optional[dict[str, Any]]:
+    """Read-only wallet fetch via a temporary tab over CDP (never touches /tasks tab or steals focus)."""
+    if not cdp_url:
+        return None
+    try:
+        from playwright.async_api import async_playwright
+    except ImportError:
+        return None
+
+    async def _run() -> Optional[dict[str, Any]]:
+        async with async_playwright() as pw:
+            browser = None
+            temp_page = None
+            try:
+                browser = await pw.chromium.connect_over_cdp(cdp_url)
+                if not browser.contexts:
+                    return None
+                ctx = browser.contexts[0]
+                temp_page = await ctx.new_page()
+                await temp_page.goto("https://pr.social/wallet", wait_until="domcontentloaded", timeout=int(timeout_sec * 1000))
+                await temp_page.wait_for_timeout(1200)
+                if "/login" in (getattr(temp_page, "url", "") or "").lower():
+                    return None
+                payload = await temp_page.evaluate(
+                    """() => {
+                        const main = document.querySelector('main');
+                        const hm = document.querySelector('.h-money');
+                        const hs = document.querySelector('.h-stats');
+                        return {
+                            url: location.href,
+                            mainText: main ? (main.innerText || '').slice(0, 2000) : (document.body.innerText || '').slice(0, 2000),
+                            hMoney: hm ? (hm.innerText || '') : '',
+                            hStats: hs ? (hs.innerText || '') : '',
+                        };
+                    }"""
+                )
+                return parse_wallet_stats_text(
+                    payload.get("mainText", ""),
+                    h_money_text=payload.get("hMoney", ""),
+                    h_stats_text=payload.get("hStats", ""),
+                    source_url=payload.get("url", "https://pr.social/wallet"),
+                )
+            finally:
+                if temp_page is not None:
+                    try:
+                        await temp_page.close()
+                    except Exception:
+                        pass
+                if browser is not None:
+                    try:
+                        await browser.close()
+                    except Exception:
+                        pass
+
+    try:
+        return await asyncio.wait_for(_run(), timeout=timeout_sec + 3.0)
+    except Exception as exc:
+        logger.debug("fetch_wallet_stats_cdp gagal/timeout (%s): %s", cdp_url, exc)
         return None

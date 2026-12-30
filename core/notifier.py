@@ -196,6 +196,41 @@ def log_telegram_error(exc: Optional[BaseException], *, source: str = "polling")
     return False
 
 
+def _format_wallet_lines(wallet_summary: Optional[dict[str, Any]]) -> list[str]:
+    if not wallet_summary:
+        return ["Keuangan (Live Dompet pr.social): belum terbaca"]
+
+    accounts = wallet_summary.get("accounts") or []
+    if not accounts:
+        return ["Keuangan (Live Dompet pr.social): belum ada akun pr_social"]
+
+    lines = ["Keuangan (Live Dompet pr.social):"]
+    any_loaded = False
+    for item in accounts:
+        acc_id = item.get("account_id", "-")
+        if not item.get("loaded"):
+            lines.append(f"- {acc_id}: belum terbaca (CDP sibuk/offline)")
+            continue
+        any_loaded = True
+        avail = float(item.get("available_usd") or 0.0)
+        pend = float(item.get("pending_wd_usd") or 0.0)
+        wd = float(item.get("withdrawn_usd") or 0.0)
+        lines.append(
+            f"- {acc_id}: Belum WD ${avail:.4f} | Dalam WD ${pend:.4f} | Sudah WD ${wd:.4f}"
+        )
+
+    if any_loaded:
+        total_avail = float(wallet_summary.get("total_available_usd") or 0.0)
+        total_pend = float(wallet_summary.get("total_pending_wd_usd") or 0.0)
+        total_wd = float(wallet_summary.get("total_withdrawn_usd") or 0.0)
+        grand = float(wallet_summary.get("grand_total_usd") or (total_avail + total_pend + total_wd))
+        lines.append(f"- Total Belum WD: ${total_avail:.4f}")
+        lines.append(f"- Total Dalam WD: ${total_pend:.4f}")
+        lines.append(f"- Total Sudah WD: ${total_wd:.4f}")
+        lines.append(f"- Total Gabungan: ${grand:.4f}")
+    return lines
+
+
 def _format_status_text(
     db: Database,
     cfg: AppConfig,
@@ -225,6 +260,8 @@ def _format_status_text(
         f"- disabled: {by_status.get('disabled', 0)}",
         "",
         *_format_schedule_lines(rt, cfg),
+        "",
+        *_format_wallet_lines(rt.get("wallet_summary")),
         "",
         *_format_live_stats_lines(live_stats, summary),
         "",
@@ -295,11 +332,13 @@ class TelegramNotifier:
         *,
         status_provider: Optional[Callable[[], dict[str, Any]]] = None,
         live_stats_provider: Optional[Callable[[], Awaitable[Optional[dict[str, Any]]]]] = None,
+        wallet_stats_provider: Optional[Callable[..., Awaitable[Optional[dict[str, Any]]]]] = None,
     ) -> None:
         self.config = config
         self.db = db
         self.status_provider = status_provider
         self.live_stats_provider = live_stats_provider
+        self.wallet_stats_provider = wallet_stats_provider
         self._token = config.env.telegram_bot_token
         self._admin_chat_id = config.env.telegram_admin_chat_id
         self._app: Any = None
@@ -344,6 +383,7 @@ class TelegramNotifier:
         try:
             self._app = Application.builder().token(self._token).build()
             self._app.add_handler(CommandHandler("status", self._cmd_status))
+            self._app.add_handler(CommandHandler("saldo", self._cmd_saldo))
             self._app.add_handler(CommandHandler("accounts", self._cmd_accounts))
             self._app.add_handler(CommandHandler("stats", self._cmd_stats))
             self._app.add_handler(CommandHandler("pause", self._cmd_pause))
@@ -490,6 +530,21 @@ class TelegramNotifier:
             except Exception as exc:
                 logger.debug("live_stats_provider gagal/timeout: %s", exc)
         text = _format_status_text(self.db, self.config, runtime_info=rt, live_stats=live_stats)
+        await update.message.reply_text(text)
+
+    async def _cmd_saldo(self, update: Any, context: Any) -> None:
+        if not self._is_authorized(update):
+            return
+        wallet_summary: Optional[dict[str, Any]] = None
+        if self.wallet_stats_provider is not None:
+            try:
+                wallet_summary = await asyncio.wait_for(self.wallet_stats_provider(force=True), timeout=18.0)
+            except Exception as exc:
+                logger.debug("wallet_stats_provider gagal/timeout: %s", exc)
+        if wallet_summary is None and self.status_provider is not None:
+            rt = self.status_provider() or {}
+            wallet_summary = rt.get("wallet_summary")
+        text = "\n".join(_format_wallet_lines(wallet_summary))
         await update.message.reply_text(text)
 
     async def _cmd_accounts(self, update: Any, context: Any) -> None:
